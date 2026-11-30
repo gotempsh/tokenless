@@ -51,7 +51,7 @@ fn derive_key(
 }
 
 pub fn seal(recipient: &PublicKey, plaintext: &[u8], aad: &[u8]) -> Result<Sealed, CoreError> {
-    let ephemeral = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral = EphemeralSecret::random();
     let epk = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(recipient);
     if !shared.was_contributory() {
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let secret = StaticSecret::random_from_rng(OsRng);
+        let secret = StaticSecret::random();
         let public = PublicKey::from(&secret);
         let sealed = seal(&public, b"hello", b"aad").unwrap();
         assert_eq!(open(&secret, &sealed, b"aad").unwrap().as_slice(), b"hello");
@@ -142,11 +142,11 @@ mod tests {
 
     #[test]
     fn wrong_aad_or_key_fails() {
-        let secret = StaticSecret::random_from_rng(OsRng);
+        let secret = StaticSecret::random();
         let public = PublicKey::from(&secret);
         let sealed = seal(&public, b"hello", b"node-1").unwrap();
         assert!(open(&secret, &sealed, b"node-2").is_err());
-        let other = StaticSecret::random_from_rng(OsRng);
+        let other = StaticSecret::random();
         assert!(open(&other, &sealed, b"node-1").is_err());
     }
 
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn public_key_encoding_round_trips() {
-        let public = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let public = PublicKey::from(&StaticSecret::random());
         assert_eq!(
             decode_public_key(&encode_public_key(&public))
                 .unwrap()

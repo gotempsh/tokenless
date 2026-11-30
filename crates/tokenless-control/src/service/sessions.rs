@@ -902,7 +902,6 @@ fn capped_ttl(
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, TimeDelta};
-    use rand::rngs::OsRng;
     use tokenless_core::authz::{Principal, Role};
     use tokenless_core::seal::{encode_public_key, SealPublicKey, SealSecretKey};
     use tokenless_core::session::OPEN_TRAFFIC_GRACE_SECS;
@@ -949,7 +948,7 @@ mod tests {
             assert!(revoked.revoked_at.is_some());
         }
 
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let node = cs
             .nodes
             .register_embedded(

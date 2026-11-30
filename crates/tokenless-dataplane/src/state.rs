@@ -424,7 +424,6 @@ pub fn build_active(
 #[cfg(test)]
 pub(crate) mod tests {
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     use tokenless_core::host::HostPattern;
     use tokenless_core::injection::InjectedHeader;
     use tokenless_core::path::{HttpMethod, PathPattern};
@@ -453,7 +452,7 @@ pub(crate) mod tests {
                 KeyUsagePurpose::DigitalSignature,
             ];
             let ca = params.self_signed(&ca_key).unwrap();
-            let seal_secret = SealSecretKey::random_from_rng(OsRng);
+            let seal_secret = SealSecretKey::random();
             let signer = SigningKey::from_bytes(&rand::random());
             Self {
                 keys: NodeKeys {

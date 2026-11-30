@@ -846,7 +846,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::{TimeDelta, Utc};
-    use rand::rngs::OsRng;
     use tokenless_core::authz::{Principal, Role};
     use tokenless_core::seal::{encode_public_key, SealPublicKey, SealSecretKey};
     use tokenless_core::snapshot::{
@@ -881,7 +880,7 @@ mod tests {
         vault: VaultId,
         rule: RuleId,
     ) -> SnapshotBody {
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let node = cs
             .nodes
             .register_embedded(host, "n", &encode_public_key(&SealPublicKey::from(&secret)))
@@ -948,7 +947,7 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let scoped = cs
             .nodes
             .register_embedded(
@@ -1060,7 +1059,7 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let node = cs
             .nodes
             .register_embedded(
@@ -1255,7 +1254,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let node = cs
             .nodes
             .register_embedded(
@@ -1335,7 +1334,7 @@ mod tests {
         let (store, cs) = services().await;
         let host = Caller::service(Principal::service("host", Role::Admin, None));
         let (vault, rule) = vault_with_rule(&cs, &host).await;
-        let secret = SealSecretKey::random_from_rng(OsRng);
+        let secret = SealSecretKey::random();
         let node = cs
             .nodes
             .register_embedded(
@@ -1350,7 +1349,7 @@ mod tests {
             .register_embedded(
                 &host,
                 "edge-2",
-                &encode_public_key(&SealPublicKey::from(&SealSecretKey::random_from_rng(OsRng))),
+                &encode_public_key(&SealPublicKey::from(&SealSecretKey::random())),
             )
             .await
             .unwrap();
@@ -1493,7 +1492,7 @@ mod tests {
             .register_embedded(
                 &host,
                 "edge-1",
-                &encode_public_key(&SealPublicKey::from(&SealSecretKey::random_from_rng(OsRng))),
+                &encode_public_key(&SealPublicKey::from(&SealSecretKey::random())),
             )
             .await
             .unwrap();
