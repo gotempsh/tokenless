@@ -37,13 +37,10 @@ test('only verified sign-in cleans the invitation files on their original broker
     .find(([, script]) => script.includes('POST /invites/accept'));
   if (!block) throw new Error('Missing invitation acceptance example');
 
-  const cleanup = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
-    .find(([, script]) => script.includes('tokenless login --server "$broker" --username "$username"'));
-  if (!cleanup) throw new Error('Missing verified cleanup example');
   const work = mkdtempSync(join(tmpdir(), 'invite-'));
   const files = ['invite.json', 'enrollment.json'];
   try {
-    writeFileSync(join(work, 'invite.json'), '{"broker":"https://original.example","username":"fixture","invite_token":"invitation"}');
+    writeFileSync(join(work, 'invite.json'), '{"broker":"https://original.example","username":"-ana","invite_token":"invitation"}');
     writeFileSync(join(work, 'enrollment.json'), '{"secret":"fixture-seed"}');
     // Run the guide's Python, substituting deterministic terminal input.
     const script = `python3() {
@@ -52,26 +49,33 @@ getpass.getpass = lambda prompt: "fixture-proof"
 exec(sys.argv[1])' "$2"
 }
 tokenless() {
+  if [ "$1" = login ]; then
+    [ "$#" = 4 ] && [ "$4" = "--username=-ana" ] && [ "$3" = "https://original.example" ] || return 2
+    return "$login_status"
+  fi
   [ "$*" = "api request POST /invites/accept --server https://original.example --anonymous --input -" ] || return 3
   jq -e '.password == "fixture-proof" and .totp_code == "fixture-proof" and .totp_secret == "fixture-seed" and .invite_token == "invitation"' >/dev/null || return 2
-  echo "<html>maintenance</html>"
+  echo "$reply"
   return "$status"
 }
 ` + block[1];
-    const accept = (status: number) => Bun.spawnSync(['sh', '-c', script], {
-      env: { ...process.env, work, TOKENLESS_URL: "https://other.example", status: String(status) },
+    const accept = (status: number, reply: string, loginStatus = 0) => Bun.spawnSync(['sh', '-c', script], {
+      env: { ...process.env, work, TOKENLESS_URL: "https://other.example", status: String(status),
+        reply, login_status: String(loginStatus) },
     }).exitCode;
-    expect(accept(1)).toBe(1);
+    const created = '{"id":"ab12","username":"-ana","totp_enrolled":true}';
+    expect(accept(1, created)).toBe(1);
+    expect(accept(0, '<html>maintenance</html>')).toBe(1);
+    expect(accept(0, created, 1)).toBe(1);
+    const recovery = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
+      .find(([, body]) => body.includes('tokenless login --server "$broker"') && !body.includes('POST /invites/accept'));
+    if (!recovery) throw new Error('Missing recovery login');
+    // Even a successful recovery login to a pre-existing account retains the invitation.
+    expect(Bun.spawnSync(['sh', '-c', 'tokenless() { return 0; }\n' + recovery[1]], {env: {...process.env, work}}).exitCode).toBe(0);
     expect(readdirSync(work).sort()).toEqual(files.sort());
-    expect(accept(0)).toBe(0);
-    expect(readdirSync(work).sort()).toEqual(files.sort());
-    const verify = (status: number) => Bun.spawnSync(['sh', '-c',
-      'tokenless() { [ "$*" = "login --server https://original.example --username fixture" ] || return 2; return "$status"; }\n' + cleanup[1]],
-      { env: { ...process.env, work, TOKENLESS_URL: 'https://other.example', status: String(status) } });
-    expect(verify(1).exitCode).toBe(1);
-    expect(readdirSync(work).sort()).toEqual(files.sort());
+    expect(guide).toContain('Wait for your authenticator to display a new code');
     writeFileSync(join(work, 'keep'), 'unrelated');
-    verify(0);
+    accept(0, created);
     expect(readdirSync(work)).toEqual(['keep']);
   } finally {
     rmSync(work, { recursive: true, force: true });

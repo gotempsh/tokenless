@@ -141,7 +141,8 @@ expired code, repeat this block using the same enrollment and a fresh code.
 ```sh
 ( cd "${work:?Set work to your invitation directory}" || exit 1
   broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
-  python3 -c 'import getpass, json
+  username=$(jq -er '.username | strings | select(length > 0)' invite.json) || exit 1
+  created=$(python3 -c 'import getpass, json
 with open("invite.json") as f:
     data = json.load(f)
     del data["broker"]
@@ -150,24 +151,34 @@ with open("enrollment.json") as f:
 data["password"] = getpass.getpass("New password: ")
 data["totp_code"] = getpass.getpass("Authenticator code: ")
 print(json.dumps(data))' |
-    tokenless api request POST /invites/accept --server "$broker" --anonymous --input - )
+    tokenless api request POST /invites/accept --server "$broker" --anonymous --input -) || exit 1
+  printf '%s\n' "$created" | jq -e --arg name "$username" '
+    .username == $name and .totp_enrolled == true and (.id | type == "string" and length > 0)
+  ' >/dev/null || exit 1
+  printf '%s\n' 'Account created. Wait for your authenticator to display a new code before signing in.'
+  tokenless login --server "$broker" --username="$username" &&
+    rm -- invite.json enrollment.json ) &&
+  rmdir -- "$work" && unset work
 ```
 
-Confirm account creation by signing in to the saved broker with the chosen
-username, password and authenticator. Use this same step if the acceptance
-response was lost or a retry reports that the invitation was consumed.
-Successful sign-in removes the invitation and seed. If the directory also
-contains other files, `rmdir` leaves them in place. If sign-in fails, keep
-the recovery files and check the invitation status with the administrator.
+Acceptance consumes the authenticator code. If verification fails, wait for
+the next code before retrying sign-in on the saved broker:
 
 ```sh
 ( cd "${work:?Set work to your invitation directory}" || exit 1
   broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
   username=$(jq -er '.username | strings | select(length > 0)' invite.json) || exit 1
-  tokenless login --server "$broker" --username "$username" &&
-    rm -- invite.json enrollment.json ) &&
-  rmdir -- "$work" && unset work
+  tokenless login --server "$broker" --username="$username" )
 ```
+
+If the acceptance response was lost, repeat the invitation inspection above.
+A pending invitation can still be used. For a username conflict, choose an
+unused username and request its enrollment. If inspection cannot confirm the
+outcome, ask the administrator to verify that this invitation was accepted and
+granted access to the intended account. A successful login alone can belong
+to a pre-existing account. After confirming acceptance and signing in, remove
+only `invite.json` and `enrollment.json` from the printed invitation directory,
+then remove the directory if empty.
 
 ## `serve`
 

@@ -142,19 +142,20 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
     }
     let body = input.map(input_json).transpose()?;
     let has_input = body.is_some();
-    let response = if anonymous || session_token_file.is_some() {
+    if anonymous || session_token_file.is_some() {
         let token = session_token_file
             .as_deref()
             .map(crate::read_token_file)
             .transpose()?;
-        session_or_public_request(
+        let response = session_or_public_request(
             &server,
             method,
             &path,
             body,
             token.as_ref().map(|s| s.as_str()),
         )
-        .await
+        .await;
+        write_response(response, has_input).await
     } else {
         let store = SessionStore::system();
         let client = ConsoleClient::open(&store, &server, &TerminalPrompter)?;
@@ -163,17 +164,15 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
         // Cleanup lookups are best effort. Their failure must never prevent
         // the requested broker operation from being sent.
-        let reconcile = matches!(
-            (method.as_str(), parts.as_slice()),
-            ("PATCH", ["users", _])
-                | (
-                    "POST",
-                    ["auth", "password" | "authenticator"]
-                        | ["auth", "authenticator", "remove"]
-                        | ["auth", "sign-ins", "revoke-others"]
-                        | ["users", _, "sign-ins", "revoke"]
-                )
-        );
+        let disables_user = matches!((method.as_str(), parts.as_slice()), ("PATCH", ["users", _]))
+            && body
+                .as_deref()
+                .and_then(|json| {
+                    serde_json::from_slice::<tokenless_control::service::users::UpdateUser>(json)
+                        .ok()
+                })
+                .is_some_and(|update| update.disabled == Some(true));
+        let mut affected_username = None;
         let mut revokes_current = Ok(false);
         let other_revoked: Result<_, LauncherError> = async {
             match (method.as_str(), parts.as_slice()) {
@@ -186,7 +185,9 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         return Ok(None);
                     }
                     if let Some(other) = client.other_saved_client(&store)? {
-                        if other.is_current_sign_in(id).await? {
+                        if other.session().username == client.session().username
+                            && other.is_current_sign_in(id).await?
+                        {
                             return Ok(Some(other.session().clone()));
                         }
                     }
@@ -196,11 +197,17 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         return Ok(None);
                     };
                     revokes_current = client.me().await.map(|user| user.id == id);
-                    if let Some(other) = client.other_saved_client(&store)? {
-                        if other.me().await?.id == id {
-                            return Ok(Some(other.session().clone()));
-                        }
-                    }
+                    affected_username = Some(if matches!(revokes_current, Ok(true)) {
+                        client.session().username.clone()
+                    } else {
+                        client.username_by_id(id).await?
+                    });
+                    return Ok(client
+                        .other_saved_client(&store)?
+                        .filter(|other| {
+                            Some(&other.session().username) == affected_username.as_ref()
+                        })
+                        .map(|other| other.session().clone()));
                 }
                 (
                     "POST",
@@ -208,10 +215,16 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                     | ["auth", "authenticator", "remove"]
                     | ["auth", "sign-ins", "revoke-others"],
                 ) => {
+                    affected_username = Some(client.session().username.clone());
                     if let Some(other) = client.other_saved_client(&store)? {
-                        if other.me().await?.id == client.me().await?.id {
+                        if other.session().username == client.session().username {
                             return Ok(Some(other.session().clone()));
                         }
+                    }
+                }
+                ("PATCH", ["users", raw]) if disables_user => {
+                    if let Some(id) = decode_id(raw) {
+                        affected_username = Some(client.username_by_id(id).await?);
                     }
                 }
                 _ => (),
@@ -222,7 +235,7 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let response = client
             .request(method, &path, body, "calling the management API")
             .await;
-        if let Ok(reply) = &response {
+        if let Ok(reply) = response {
             // The broker clears this cookie on logout. Forget only the sign-in it ended.
             let clears_session = reply
                 .headers()
@@ -236,6 +249,8 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         .and_then(|pair| pair.split_once('='))
                         == Some((tokenless_auth::cookie::SESSION_COOKIE, ""))
                 });
+            // Deliver the committed result before any local or network cleanup.
+            let written = write_response(Ok(reply), has_input).await;
             let forget = |session| {
                 if let Err(error) = store.forget(session) {
                     eprintln!(
@@ -253,11 +268,22 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                 Ok(None) => {}
                 Err(error) => eprintln!("Revocation succeeded. Could not verify the other saved sign-in for cleanup: {error}"),
             }
-            if reconcile {
-                client.reconcile_saved_sessions(&store).await;
+            if let Some(username) = affected_username {
+                client.reconcile_saved_sessions(&store, &username).await;
             }
+            return written;
         }
-        response
+        write_response(response, has_input).await
+    }
+}
+
+async fn write_response(
+    response: Result<reqwest::Response, LauncherError>,
+    has_input: bool,
+) -> Result<ExitCode, CliError> {
+    let io = |source| CliError::Io {
+        context: "writing management API output".into(),
+        source,
     };
     let mut response = response.map_err(|error| match error {
         // Older brokers include rejected JSON values in validation errors.

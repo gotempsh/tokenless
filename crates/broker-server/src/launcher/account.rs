@@ -1459,6 +1459,31 @@ impl<'p> ConsoleClient<'p> {
         self.pages("/users", "listing people").await
     }
 
+    /// Resolve the target with the acting administrator's credentials.
+    pub async fn username_by_id(&self, id: UserId) -> Result<String, LauncherError> {
+        for number in 1u64.. {
+            let page: Page<UserSummary> = self
+                .call(
+                    Method::GET,
+                    &format!("/users?page={number}&page_size={PAGE_SIZE}"),
+                    None,
+                    "identifying the account affected by revocation",
+                )
+                .await?;
+            let last = page.items.len() < PAGE_SIZE
+                || number.saturating_mul(PAGE_SIZE as u64) >= page.total;
+            if let Some(user) = page.items.into_iter().find(|user| user.id == id) {
+                return Ok(user.username);
+            }
+            if last {
+                break;
+            }
+        }
+        Err(LauncherError::config(format!(
+            "could not identify user {id} for saved sign-in cleanup"
+        )))
+    }
+
     /// Someone's sign-ins, for an admin.
     pub async fn user_sign_ins(&self, user: &UserId) -> Result<Vec<SignInRecord>, LauncherError> {
         self.pages(&format!("/users/{user}/sign-ins"), "listing their sign-ins")
@@ -1506,7 +1531,7 @@ impl<'p> ConsoleClient<'p> {
 
     /// Recheck both slots after the broker commits. A login saved while the
     /// request was in flight can itself be among the revoked sessions.
-    pub async fn reconcile_saved_sessions(&self, store: &SessionStore) {
+    pub async fn reconcile_saved_sessions(&self, store: &SessionStore, username: &str) {
         for key in [
             self.session.server.clone(),
             manage_key(&self.session.server),
@@ -1519,6 +1544,9 @@ impl<'p> ConsoleClient<'p> {
                     return Err(LauncherError::config(
                         "saved sign-in belongs to a different broker or login slot",
                     ));
+                }
+                if session.username != username {
+                    return Ok(());
                 }
                 let candidate = Self {
                     session,

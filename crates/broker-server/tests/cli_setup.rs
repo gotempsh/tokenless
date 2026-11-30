@@ -1555,6 +1555,17 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
         token: "replaced-fixture".into(),
         ..original.clone()
     };
+    let unrelated = account::SavedSession {
+        username: "unrelated".into(),
+        token: "unrelated-fixture".into(),
+        manage: false,
+        ..original.clone()
+    };
+    sessions.save(&unrelated).unwrap();
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = probes.clone();
+    let printed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let wait_for_stdout = printed.clone();
     let app = Router::new()
         .route(
             "/api/v1/auth/sign-ins/revoke-others",
@@ -1566,23 +1577,64 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
             }),
         )
         .route(
+            "/api/v1/users/{id}",
+            axum::routing::patch(|| async { axum::Json(serde_json::json!({ "role": "member" })) }),
+        )
+        .route(
             "/api/v1/auth/me",
-            get(|headers: HeaderMap| async move {
-                assert!(headers["cookie"]
-                    .to_str()
-                    .unwrap()
-                    .contains("replaced-fixture"));
-                StatusCode::UNAUTHORIZED
+            get(move |headers: HeaderMap| {
+                let seen = seen.clone();
+                let printed = wait_for_stdout.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(headers["cookie"]
+                        .to_str()
+                        .unwrap()
+                        .contains("replaced-fixture"));
+                    tokio::time::timeout(std::time::Duration::from_secs(5), printed.notified())
+                        .await
+                        .unwrap();
+                    StatusCode::UNAUTHORIZED
+                }
             }),
         );
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let output =
-        finish(cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"])).await;
+    let input = cli.home.path().join("update.json");
+    std::fs::write(&input, r#"{"role":"member"}"#).unwrap();
+    let update = finish(cli.spawn(&[
+        "api",
+        "request",
+        "PATCH",
+        &format!("/users/{}", uuid::Uuid::new_v4()),
+        "--input",
+        input.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(update.status.success());
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut child = cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"]);
+    let mut stdout = child.stdout.take().unwrap();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let expected = br#"{"revoked":1}"#;
+        let mut bytes = vec![0; expected.len()];
+        stdout.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        printed.notify_one();
+    })
+    .await
+    .unwrap();
+    let output = finish(child).await;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(sessions.load(&original.key()).unwrap().is_none());
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        sessions.load(&server).unwrap().unwrap().token,
+        unrelated.token
+    );
     task.abort();
 }

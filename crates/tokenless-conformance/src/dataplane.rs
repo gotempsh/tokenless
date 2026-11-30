@@ -536,13 +536,7 @@ impl Harness {
                 .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
             closes_within(tls, CUT_BOUND),
         );
-        check!(CHECK, matches!(&cut, Ok(report) if report.snapshot_version == Some(version)),
-            "session_cut did not acknowledge the installed revocation within {CUT_BOUND:?}: {cut:?}");
-        check!(
-            CHECK,
-            closed,
-            "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
-        );
+        confirm_revocation_cut(version, cut, closed, self.dataplane.lease_valid())?;
         binding.revoke();
         Ok(())
     }
@@ -918,6 +912,31 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> String {
     String::from_utf8_lossy(&head).into_owned()
 }
 
+fn confirm_revocation_cut(
+    version: u64,
+    cut: Result<tokenless_dataplane::CutReport, DataPlaneError>,
+    closed: bool,
+    lease_valid: bool,
+) -> Result<(), ConformanceFailure> {
+    const CHECK: &str = "revoking_cuts_open_traffic";
+    check!(
+        CHECK,
+        matches!(&cut, Ok(report) if report.snapshot_version == Some(version)),
+        "session_cut did not acknowledge the installed revocation within {CUT_BOUND:?}: {cut:?}"
+    );
+    check!(
+        CHECK,
+        closed,
+        "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
+    );
+    check!(
+        CHECK,
+        lease_valid,
+        "the policy lease expired before the revocation cut could be confirmed"
+    );
+    Ok(())
+}
+
 /// Whether the other side closes `stream` within `bound`.
 async fn closes_within(mut stream: impl AsyncRead + AsyncWrite + Unpin, bound: Duration) -> bool {
     let mut buf = [0u8; 1024];
@@ -957,5 +976,21 @@ impl AuditShipper for ToControl {
                 path: "ingest_audit".into(),
                 reason: e.to_string(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tunnel_on_an_expired_lease_does_not_prove_revocation() {
+        let cut = tokenless_dataplane::CutReport {
+            snapshot_version: Some(1),
+            connections_closed: 1,
+            waited: Duration::from_secs(2),
+        };
+        assert!(confirm_revocation_cut(1, Ok(cut.clone()), true, false).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut), true, true).is_ok());
     }
 }
