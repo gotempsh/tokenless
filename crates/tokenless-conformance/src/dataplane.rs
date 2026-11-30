@@ -235,7 +235,7 @@ impl Harness {
             .await
             .map_err(|e| setup(&e))?
             .id;
-        let seal_secret = SealSecretKey::random_from_rng(rand::rngs::OsRng);
+        let seal_secret = SealSecretKey::random();
         let registered = control
             .nodes
             .register_embedded(

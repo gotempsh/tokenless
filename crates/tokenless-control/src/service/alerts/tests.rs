@@ -624,9 +624,8 @@ async fn a_node_s_audit_batch_raises_alerts() {
     let node = cs
         .nodes
         .register_embedded(&host, "edge-1", &{
-            use rand::rngs::OsRng;
             use tokenless_core::seal::{encode_public_key, SealPublicKey, SealSecretKey};
-            encode_public_key(&SealPublicKey::from(&SealSecretKey::random_from_rng(OsRng)))
+            encode_public_key(&SealPublicKey::from(&SealSecretKey::random()))
         })
         .await
         .unwrap();

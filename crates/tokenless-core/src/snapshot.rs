@@ -440,14 +440,13 @@ impl SignedSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use rand::rngs::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     use super::*;
     use crate::seal::seal;
 
     fn body() -> SnapshotBody {
-        let node_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let node_key = PublicKey::from(&StaticSecret::random());
         let node_id = NodeId::new();
         SnapshotBody {
             format: SNAPSHOT_FORMAT,
@@ -625,7 +624,7 @@ mod tests {
         let key = SigningKey::from_bytes(&rand::random());
         let signed = |b: &SnapshotBody| SignedSnapshot::sign(b, &key).unwrap();
         let mut b = body();
-        let node_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let node_key = PublicKey::from(&StaticSecret::random());
         let (rule_id, credential_id) = (RuleId::new(), CredentialId::new());
         b.rules.push(SnapshotRule {
             rule_id,
