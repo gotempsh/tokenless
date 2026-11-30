@@ -1088,8 +1088,12 @@ mod tests {
         for step in [
             "configured for newly minted bundle sessions",
             "run `tokenless session info --json` inside that workload",
-            "tokenless run --vault <vault> --bundle <bundle> -- <command>",
-            "report its access as unverified",
+            "compare the current time with `grant_expires_at`",
+            "exclude the rule and repeat rule selection",
+            "original `--request-limit`",
+            "carry forward only the remaining allowance",
+            "leave the workload in place",
+            "report effective access for that request as unverified",
         ] {
             assert!(instructions.contains(step), "missing: {step}");
         }

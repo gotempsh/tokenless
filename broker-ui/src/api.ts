@@ -469,6 +469,7 @@ export interface DiscoveredService {
   /** Empty: any method. */
   methods: string[];
   enabled: boolean;
+  grant_expires_at?: string;
   kind?: ServiceKind;
   mcp_path?: string;
 }

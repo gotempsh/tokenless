@@ -101,12 +101,24 @@ service in the same vault already works.
    (GET and HEAD for HTTP read-only access). Report this as configured for
    newly minted bundle sessions. Each session keeps the rule IDs it had at mint.
    For a running workload, run `tokenless session info --json` inside that
-   workload and check the enabled rule IDs against the requested scope. If
-   its session lacks a new rule, relaunch from the parent shell with
-   `tokenless run --vault <vault> --bundle <bundle> -- <command>` on the
-   selected broker, without a pre-supplied session token. Repeat the session
-   check inside the new workload. If you cannot inspect
-   the workload’s session, report its access as unverified.
+   workload. For each matching enabled rule, compare the current time with
+   `grant_expires_at`. At or after that deadline, exclude the rule and repeat
+   rule selection among the session’s remaining grants as in step 1. A broader
+   rule or another credential may now win. If you cannot establish a matching
+   grant’s deadline for the current session from discovery or its mint record,
+   report effective access for that request as unverified.
+
+   If a new rule is missing and the launcher renews automatically, recheck
+   after its next renewal. Use the original launch configuration for any
+   authorized replacement session. Preserve the broker, identity, vault,
+   bundle and launch restrictions, including the original `--request-limit`
+   (e.g. `--request-limit 10`), TTL, absolute deadlines and bindings. A fresh
+   session gets a fresh request counter. If the budget covers the whole task,
+   carry forward only the remaining allowance. For a supplied token, use its
+   original issuer to obtain an equivalently restricted replacement. If the
+   constraints are unknown or the launcher cannot enforce them, leave the
+   workload in place and report the missing access. Repeat the session check
+   inside the replacement workload.
    If an older CLI omits the rule, verify it in the vault’s Rules view or report
    its scope as unverified. Check `test.outcome` and report `no_probe` as unverified upstream.
    On a timeout or partial save, inspect service and bundle metadata before
@@ -125,7 +137,9 @@ tokenless session info          # readable summary
 tokenless session info --json   # for scripts
 ```
 
-For each service it lists the hosts and the allowed methods and paths.
+For each service it lists the hosts and the allowed methods and paths. Check
+the grant deadline and rule selection as described in the onboarding steps
+before relying on a listed rule.
 Most services stop there. A service lists placeholders only when an admin
 added some to it:
 
@@ -245,7 +259,7 @@ plain-text reason:
 | 403 `no rule in this session allows <METHOD> <path> on <host>` | The host is brokered, but not for this method or path | Don't retry another way. Tell the user which access is missing (method, path, host) so they can widen the rule or the bundle |
 | 403 `no rule in this session covers <host>` | The host isn't in your session and unmatched hosts are blocked | Ask the user to add the service to the bundle |
 | 403 `<host> resolves to <ip>, which is ...` | Egress to that address range is blocked | Ask an admin; don't work around it |
-| 407 `proxy session rejected: ...` | The session expired or was revoked | Tell the user; they create a new session on the bundle's page, or restart the command with `tokenless run --bundle` |
+| 407 `proxy session rejected: ...` | The session expired or was revoked | Use the replacement-session procedure above to preserve the workload’s restrictions |
 | 429 `session request limit of <n> reached` | The session has used all the requests it was minted with | Stop and tell the user; retrying won't help |
 | 503 with `retry-after` | The node hasn't caught up with a new session yet | Retry after the given delay |
 | 502 | The upstream service failed or couldn't be reached | Retrying later may help |

@@ -146,3 +146,8 @@ test("trimming large pasted entries scans only their edges", () => {
   expect(performance.now() - start).toBeLessThan(1000);
   expect(destinations).toEqual([entry]);
 });
+
+test("whitespace-only entries disappear after Unicode trimming", () => {
+  expect(distinctDestinations(["api.example.com", "\u0085"])).toEqual(["api.example.com"]);
+  expect(distinctDestinations([" \u0085\t"])).toEqual([]);
+});

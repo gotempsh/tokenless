@@ -125,7 +125,7 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
         bundle: "code-review".into(),
         ttl_secs: 300,
         longest: false,
-        request_limit: None,
+        request_limit: Some(10),
         labels: BTreeMap::new(),
         renews: None,
     };
@@ -157,6 +157,8 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     assert_eq!(original_info.services[0].rule_id, added.rule.id);
     let fresh = launcher.mint(&work, &request).await.unwrap();
     let fresh_info = launcher.discover(&fresh.token).await.unwrap();
+    assert_eq!(original_info.session.request_limit, Some(10));
+    assert_eq!(fresh_info.session.request_limit, Some(10));
     assert_eq!(fresh_info.services.len(), 2);
     for id in [added.rule.id, again.rule.id] {
         assert!(fresh_info

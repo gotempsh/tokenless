@@ -276,6 +276,7 @@ mod tests {
         use tokenless_control::service::sessions::DiscoveredPlaceholder;
         use tokenless_core::ids::RuleId;
         let service = |name: &str, enabled: bool, env: &str, placeholder: &str| DiscoveredService {
+            grant_expires_at: None,
             rule_id: RuleId::new(),
             rule: name.into(),
             credential: name.into(),

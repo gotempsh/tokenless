@@ -82,7 +82,7 @@ export function distinctDestinations(entries: string[]): string[] {
     const port = match[2] === undefined ? 443 : Number(match[2]);
     if (port < 1 || port > 65535) return entry;
     return match[1].toLowerCase() + (port === 443 ? "" : `:${port}`);
-  }))];
+  }).filter(entry => entry.length > 0))];
 }
 
 /** Where a credential's requests go, for lists: its override or its template's hosts. */

@@ -97,7 +97,7 @@ try {
   await summary.getByRole("button", { name: "Hide all 10000 destinations" }).click();
   assert.equal(await allHosts.count(), 0);
   assert.equal(await summary.getByText(/^service-\d+\.example\.com$/).count(), 8);
-  await input.fill("api.example.com, uploads.example.com:8443\nAPI.EXAMPLE.COM:443, https:// api.example.com/, api.example.com:+443, uploads.example.com:+8443");
+  await input.fill("api.example.com, uploads.example.com:8443\nAPI.EXAMPLE.COM:443, https:// api.example.com/, api.example.com:+443, uploads.example.com:+8443,\u0085");
   await advanced.click();
   assert(await summary.getByText("api.example.com", { exact: true }).isVisible());
   assert(await summary.getByText("uploads.example.com:8443").isVisible());
@@ -128,7 +128,13 @@ try {
   await input.waitFor();
   await summary.getByText("choose destination hosts").waitFor();
   assert.equal(await summary.getByText("default.example.com").count(), 0);
+  await page.locator("#secret-key").fill("fixture");
+  await input.fill("\u0085");
+  assert(await save.isDisabled());
+  await page.getByText("Enter at least one destination host.").waitFor();
+  await summary.getByText("choose destination hosts").waitFor();
   await input.fill(destinations[0]);
+  assert(await save.isEnabled());
   await summary.getByText(destinations[0], { exact: true }).waitFor();
   await input.fill("");
   await summary.getByText("choose destination hosts").waitFor();

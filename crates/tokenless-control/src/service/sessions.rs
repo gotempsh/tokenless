@@ -131,6 +131,9 @@ pub struct DiscoveredService {
     pub methods: Vec<String>,
     /// Disabled rules stay in the session but get no credential.
     pub enabled: bool,
+    /// Effective end of this grant from the verified token, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at: Option<DateTime<Utc>>,
     pub placeholders: Vec<DiscoveredPlaceholder>,
     /// `mcp` for an MCP server, which clients reach through the gateway.
     #[serde(default)]
@@ -629,7 +632,7 @@ impl SessionService {
                 reason: format!("proxy session {id} has been revoked"),
             });
         }
-        let services = self.services_of(&session).await?;
+        let services = self.services_of(&session, Some(&claims)).await?;
         Ok(SessionDiscovery { session, services })
     }
 
@@ -641,7 +644,7 @@ impl SessionService {
         id: &SessionId,
     ) -> Result<Vec<DiscoveredService>, ControlError> {
         let session = self.get(caller, id).await?;
-        self.services_of(&session).await
+        self.services_of(&session, None).await
     }
 
     /// The session's rules with their credentials and templates, in the
@@ -649,6 +652,7 @@ impl SessionService {
     async fn services_of(
         &self,
         session: &ProxySession,
+        claims: Option<&SessionClaims>,
     ) -> Result<Vec<DiscoveredService>, ControlError> {
         // Bounded by the session's rule count (at most a bundle's 100).
         let mut services = Vec::with_capacity(session.rule_ids.len());
@@ -688,6 +692,7 @@ impl SessionService {
                 paths: rule.allow.paths.iter().map(ToString::to_string).collect(),
                 methods: rule.allow.methods.iter().map(ToString::to_string).collect(),
                 enabled: rule.enabled,
+                grant_expires_at: claims.map(|claims| claims.rule_deadline(rule_id)),
                 placeholders: credential
                     .substitutions
                     .into_iter()
@@ -1090,6 +1095,23 @@ mod tests {
         assert!(claims.strict);
         assert_eq!(claims.rule_deadline(&rule), grant);
         assert_eq!(claims.rule_deadline(&other), claims.exp);
+        let discovery = cs.sessions.discover_self(&minted.token).await.unwrap();
+        let reported: BTreeMap<_, _> = discovery
+            .services
+            .iter()
+            .map(|svc| (svc.rule_id, svc.grant_expires_at))
+            .collect();
+        assert_eq!(
+            reported,
+            BTreeMap::from([(rule, Some(grant)), (other, Some(claims.exp))])
+        );
+        assert!(cs
+            .sessions
+            .services(&host, &minted.session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|svc| svc.grant_expires_at.is_none()));
 
         let events = cs
             .audit

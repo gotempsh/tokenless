@@ -979,10 +979,22 @@ async fn end_to_end() {
             .await
             .unwrap();
         assert_eq!(unasked.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(listed(ask_port().await), ["local-upstream"]);
+        let initial_listing = ask_port().await;
+        assert_eq!(
+            initial_listing["services"][0]["grant_expires_at"],
+            json!(session.expires_at)
+        );
+        assert_eq!(listed(initial_listing), ["local-upstream"]);
         live.renew_now().await.unwrap();
         assert_eq!(live.current.load().rule_ids.len(), 2);
-        let mut after = listed(ask_port().await);
+        let renewed_listing = ask_port().await;
+        for service in renewed_listing["services"].as_array().unwrap() {
+            assert_eq!(
+                service["grant_expires_at"],
+                json!(live.current.load().expires_at)
+            );
+        }
+        let mut after = listed(renewed_listing);
         after.sort();
         assert_eq!(after, ["local-upstream", "local-upstream-read"]);
 
