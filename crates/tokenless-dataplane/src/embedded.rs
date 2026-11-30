@@ -143,6 +143,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_an_expired_lease_keeps_its_observed_deadline_in_the_past() {
+        let f = Fixture::new();
+        let (dp, installer) =
+            DataPlane::start_embedded(config(), copy_keys(&f), Arc::new(Collect::default()))
+                .await
+                .unwrap();
+        let mut short = f.snapshot_body(1, vec![]);
+        short.lease_secs = 1;
+        installer.install(&f.sign(&short)).unwrap();
+        let previous = dp.lease_deadline().unwrap();
+        tokio::time::sleep_until(previous.into()).await;
+        installer.install(&f.snapshot(2, vec![])).unwrap();
+        assert!(std::time::Instant::now() >= previous);
+        assert!(dp.lease_valid());
+        assert!(dp.lease_deadline().unwrap() > previous);
+    }
+
+    #[tokio::test]
     async fn installs_verified_snapshots_and_refuses_the_rest() {
         let f = Fixture::new();
         let (dp, installer) =

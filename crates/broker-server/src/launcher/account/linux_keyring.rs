@@ -6,6 +6,7 @@
 //! across mount namespaces. No filesystem participates in a keyring update.
 
 use super::{decode, keychain_outcome, Keychain, LauncherError, KEYCHAIN_SERVICE};
+use chrono::{DateTime, Utc};
 use keyring::keyutils::{decode_error, KeyutilsCredential};
 use linux_keyutils::{Key, KeyRing, KeyRingIdentifier};
 use zeroize::Zeroizing;
@@ -22,14 +23,120 @@ fn search(ring: KeyRing, description: &str) -> keyring::Result<Option<Key>> {
     }
 }
 
-fn lookup(name: &str) -> keyring::Result<Option<Key>> {
-    let slot = slot(name)?;
-    if let Some(ring) = slot.persistent {
-        if let Some(key) = search(ring, &slot.description)? {
-            return Ok(Some(key));
-        }
+// The index is updated in place in the UID keyring. Concurrent writers
+// therefore link the same index serial into their session and persistent
+// rings. Each login's secret is a separate immutable key. Forgetting it
+// invalidates only that generation and never reopens a displaced login.
+struct Slot {
+    native: KeyutilsCredential,
+    user: KeyRing,
+    index: String,
+}
+
+impl Slot {
+    fn open(name: &str) -> keyring::Result<Self> {
+        let native = slot(name)?;
+        let user = KeyRing::from_special_id(KeyRingIdentifier::User, true).map_err(decode_error)?;
+        let thread =
+            KeyRing::from_special_id(KeyRingIdentifier::Thread, true).map_err(decode_error)?;
+        // Some PAM configurations give the caller a separate session ring.
+        // Possess @u on this thread while accessing the shared index.
+        thread.link_keyring(user).map_err(decode_error)?;
+        let index = format!("tokenless-index:{}", native.description);
+        Ok(Self {
+            native,
+            user,
+            index,
+        })
     }
-    search(slot.session, &slot.description)
+
+    fn find(&self, description: &str) -> keyring::Result<Option<Key>> {
+        for ring in [
+            Some(self.user),
+            self.native.persistent,
+            Some(self.native.session),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(key) = search(ring, description)? {
+                self.pin(key)?;
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+
+    fn pin(&self, key: Key) -> keyring::Result<()> {
+        self.native.session.link_key(key).map_err(decode_error)?;
+        if let Some(ring) = self.native.persistent {
+            ring.link_key(key).map_err(decode_error)?;
+        }
+        Ok(())
+    }
+
+    fn lookup(&self) -> keyring::Result<Option<Key>> {
+        let Some(index) = self.find(&self.index)? else {
+            return self.find(&self.native.description);
+        };
+        for _ in 0..3 {
+            let id = read(index)?;
+            let generation = uuid::Uuid::parse_str(&id).map_err(|_| {
+                keyring::Error::Invalid("session index".into(), "invalid generation".into())
+            })?;
+            match self.find(&format!("tokenless-login:{generation}")) {
+                Ok(Some(key)) => return Ok(Some(key)),
+                Ok(None) | Err(keyring::Error::NoEntry) => {
+                    if read(index)?.as_str() == id.as_str() {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(keyring::Error::PlatformFailure(Box::new(
+            std::io::Error::other("the saved sign-in changed repeatedly during lookup"),
+        )))
+    }
+
+    fn publish(
+        &self,
+        json: &str,
+        expires_at: DateTime<Utc>,
+        previous: Option<Key>,
+    ) -> keyring::Result<()> {
+        let id = uuid::Uuid::new_v4();
+        // Allocate before publishing. A displaced generation can remain
+        // pinned by another OS session, so limit its lifetime at creation.
+        let ttl = expires_at
+            .signed_duration_since(Utc::now())
+            .num_seconds()
+            .saturating_add(1)
+            .max(1);
+        let staging =
+            KeyRing::from_special_id(KeyRingIdentifier::Thread, true).map_err(decode_error)?;
+        let fresh = staging
+            .add_key(&format!("tokenless-login:{id}"), json.as_bytes())
+            .map_err(decode_error)?;
+        fresh
+            .set_timeout(usize::try_from(ttl).unwrap_or(usize::MAX))
+            .map_err(decode_error)?;
+        self.user.link_key(fresh).map_err(decode_error)?;
+        self.pin(fresh)?;
+        let index = self
+            .user
+            .add_key(&self.index, id.to_string().as_bytes())
+            .map_err(decode_error)?;
+        self.pin(index)?;
+        if let Some(old) = previous {
+            invalidate(old)?;
+        }
+        Ok(())
+    }
+}
+
+fn lookup(name: &str) -> keyring::Result<Option<Key>> {
+    Slot::open(name)?.lookup()
 }
 
 // A lookup returns a serial, not a kernel reference. A replacement may
@@ -72,37 +179,10 @@ impl Keychain {
         Ok(read_slot(name, read)?.map(|(_, value)| value))
     }
 
-    pub(super) fn set(name: &str, json: &str) -> keyring::Result<()> {
-        let slot = slot(name)?;
-        let previous = lookup(name)?;
-        // add_key updates a matching key in place. Stage in a fresh thread's
-        // empty keyring, then KEYCTL_LINK atomically replaces the slot link.
-        std::thread::scope(|scope| {
-            let writer = std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    let staging = KeyRing::from_special_id(KeyRingIdentifier::Thread, true)
-                        .map_err(decode_error)?;
-                    let fresh = staging
-                        .add_key(&slot.description, json.as_bytes())
-                        .map_err(decode_error)?;
-                    slot.session.link_key(fresh).map_err(decode_error)?;
-                    if let Some(ring) = slot.persistent {
-                        ring.link_key(fresh).map_err(decode_error)?;
-                    }
-                    // Retire direct links to the displaced credential held by
-                    // other login sessions, even after the persistent ring expires.
-                    if let Some(old) = previous {
-                        invalidate(old)?;
-                    }
-                    Ok(())
-                })
-                .map_err(|e| keyring::Error::PlatformFailure(Box::new(e)))?;
-            writer.join().map_err(|_| {
-                keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
-                    "keyring writer terminated",
-                )))
-            })?
-        })
+    pub(super) fn set(name: &str, json: &str, expires_at: DateTime<Utc>) -> keyring::Result<()> {
+        let slot = Slot::open(name)?;
+        let previous = slot.lookup()?;
+        slot.publish(json, expires_at, previous)
     }
 
     pub(super) fn remove(name: &str) -> keyring::Result<bool> {
@@ -144,6 +224,10 @@ pub(super) fn remove_keychain_entry(
 mod tests {
     use super::*;
 
+    fn expiry() -> DateTime<Utc> {
+        Utc::now() + chrono::TimeDelta::hours(1)
+    }
+
     #[test]
     fn session_link_survives_loss_of_the_persistent_link() {
         let name = format!("test-{}", uuid::Uuid::new_v4());
@@ -153,18 +237,89 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         let Some(ring) = slot.persistent else { return };
-        for legacy in [true, false] {
-            if legacy {
-                use keyring::credential::CredentialApi;
-                slot.set_password("saved").unwrap();
-            } else {
-                Keychain::set(&name, "saved").unwrap();
-            }
-            let key = ring.search(&slot.description).unwrap();
-            ring.unlink_key(key).unwrap();
-            assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "saved");
-            assert!(Keychain::remove(&name).unwrap());
+        use keyring::credential::CredentialApi;
+        slot.set_password("saved").unwrap();
+        let key = ring.search(&slot.description).unwrap();
+        ring.unlink_key(key).unwrap();
+        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "saved");
+        assert_eq!(ring.search(&slot.description).unwrap(), key);
+        assert!(Keychain::remove(&name).unwrap());
+
+        let saved = "saved";
+        Keychain::set(&name, saved, expiry()).unwrap();
+        let key = lookup(&name).unwrap().unwrap();
+        ring.unlink_key(key).unwrap();
+        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), saved);
+        assert_eq!(
+            ring.search(key.metadata().unwrap().get_description())
+                .unwrap(),
+            key
+        );
+        assert!(Keychain::remove(&name).unwrap());
+    }
+
+    #[test]
+    fn reading_in_another_os_session_pins_the_index_and_secret_there() {
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
         }
+        Keychain::set(&name, "saved", expiry()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                keyutils_raw::keyctl_join_session_keyring(None).unwrap();
+                let slot = Slot::open(&name).unwrap();
+                assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "saved");
+                let index = search(slot.user, &slot.index).unwrap().unwrap();
+                let id = read(index).unwrap();
+                let secret = search(slot.user, &format!("tokenless-login:{}", id.as_str()))
+                    .unwrap()
+                    .unwrap();
+                // Unlink only succeeds for a direct link in this reader's ring.
+                slot.native.session.unlink_key(index).unwrap();
+                slot.native.session.unlink_key(secret).unwrap();
+            });
+        });
+        assert!(Keychain::remove(&name).unwrap());
+    }
+
+    #[test]
+    fn separate_os_sessions_share_one_slot_through_overlapping_logins_and_logout() {
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
+        }
+        let (a_tx, a_rx) = std::sync::mpsc::channel();
+        let (b_tx, b_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (label, tx, rx) in [("first", a_tx, b_rx), ("second", b_tx, a_rx)] {
+                let name = &name;
+                scope.spawn(move || {
+                    keyutils_raw::keyctl_join_session_keyring(None).unwrap();
+                    let slot = Slot::open(name).unwrap();
+                    let previous = slot.lookup().unwrap();
+                    assert!(previous.is_none());
+                    // Both writers have observed the same empty slot.
+                    tx.send(()).unwrap();
+                    rx.recv().unwrap();
+                    slot.publish(label, expiry(), previous).unwrap();
+                    tx.send(()).unwrap();
+                    rx.recv().unwrap();
+                    let winner = Keychain::get(name).unwrap().unwrap();
+                    assert!(matches!(winner.as_str(), "first" | "second"));
+                    tx.send(()).unwrap();
+                    rx.recv().unwrap();
+                    if label == "second" {
+                        assert!(Keychain::remove(name).unwrap());
+                    }
+                    tx.send(()).unwrap();
+                    rx.recv().unwrap();
+                    assert!(Keychain::get(name).unwrap().is_none());
+                });
+            }
+        });
     }
 
     #[test]
@@ -174,17 +329,18 @@ mod tests {
             assert!(super::super::keychain_unavailable(&e), "{e}");
             return;
         }
-        Keychain::set(&name, "old").unwrap();
+        Keychain::set(&name, "old", expiry()).unwrap();
+        let new = "new";
         let replaced = std::cell::Cell::new(false);
         let (_, value) = read_slot(&name, |key| {
             if !replaced.replace(true) {
-                Keychain::set(&name, "new")?;
+                Keychain::set(&name, new, expiry())?;
             }
             read(key)
         })
         .unwrap()
         .unwrap();
-        assert_eq!(value.as_str(), "new");
+        assert_eq!(value.as_str(), new);
         assert!(Keychain::remove(&name).unwrap());
     }
 
@@ -196,18 +352,19 @@ mod tests {
             eprintln!("kernel keyring unavailable: {e}");
             return;
         }
-        Keychain::set(&name, "old").unwrap();
+        Keychain::set(&name, "old", expiry()).unwrap();
+        let new = "new";
         let old = lookup(&name).unwrap().unwrap();
         KeyRing::from_special_id(KeyRingIdentifier::Thread, true)
             .unwrap()
             .link_key(old)
             .unwrap();
-        Keychain::set(&name, "new").unwrap();
+        Keychain::set(&name, new, expiry()).unwrap();
         match old.invalidate().map_err(decode_error) {
             Ok(()) | Err(keyring::Error::NoEntry) => (),
             Err(error) => panic!("{error}"),
         }
-        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "new");
+        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), new);
         assert!(Keychain::remove(&name).unwrap());
     }
 }

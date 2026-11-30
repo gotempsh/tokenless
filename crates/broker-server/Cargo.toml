@@ -66,6 +66,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-keyutils = { version = "0.2", features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+keyutils-raw = "0.4"
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["user"] }
 

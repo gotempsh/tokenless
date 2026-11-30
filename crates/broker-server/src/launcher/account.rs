@@ -309,7 +309,7 @@ impl Keychain {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn set(server: &str, json: &str) -> Result<(), keyring::Error> {
+    fn set(server: &str, json: &str, _expires_at: DateTime<Utc>) -> Result<(), keyring::Error> {
         keyring::Entry::new(KEYCHAIN_SERVICE, server)?.set_password(json)
     }
 
@@ -405,10 +405,17 @@ fn decode(server: &str, json: &str) -> Result<SavedSession, LauncherError> {
     })
 }
 
+// OS keychains may compare names case-insensitively. URL paths and session
+// purposes are part of the credential boundary on every backend.
+fn decode_slot(key: &str, json: &str) -> Result<Option<SavedSession>, LauncherError> {
+    let session = decode(key, json)?;
+    Ok((session.key() == key).then_some(session))
+}
+
 impl SessionVault for Keychain {
     fn load(&self, server: &str) -> Result<Option<SavedSession>, LauncherError> {
         match Self::get(server).map_err(|e| keychain("reading", server, e))? {
-            Some(json) => decode(server, &json).map(Some),
+            Some(json) => decode_slot(server, &json),
             None => Ok(None),
         }
     }
@@ -416,7 +423,7 @@ impl SessionVault for Keychain {
     fn save(&self, session: &SavedSession) -> Result<(), LauncherError> {
         #[cfg(not(target_os = "linux"))]
         let _lock = keychain_write_lock()?;
-        Self::set(&session.key(), &encode(session)?)
+        Self::set(&session.key(), &encode(session)?, session.expires_at)
             .map_err(|e| keychain("saving", &session.server, e))
     }
 
@@ -479,10 +486,7 @@ impl SessionVault for SessionFiles {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Self::io(format!("reading {}", path.display()))(e)),
         };
-        let session = decode(server, &json)?;
-        // Two servers whose names differ only in punctuation share a file
-        // name; never hand one server's session to the other.
-        Ok((session.key() == server).then_some(session))
+        decode_slot(server, &json)
     }
 
     fn save(&self, session: &SavedSession) -> Result<(), LauncherError> {
@@ -586,7 +590,7 @@ impl SessionStore {
         #[cfg(not(target_os = "linux"))]
         let _lock = keychain_write_lock()?;
         let json = encode(session)?;
-        match Keychain::set(&session.key(), &json) {
+        match Keychain::set(&key, &json, session.expires_at) {
             Ok(()) => {
                 // A file from a time without a keychain is now stale.
                 if let Some(files) = &self.files {
@@ -621,7 +625,11 @@ impl SessionStore {
 impl SessionVault for SessionStore {
     fn load(&self, server: &str) -> Result<Option<SavedSession>, LauncherError> {
         match Keychain::get(server) {
-            Ok(Some(json)) => return decode(server, &json).map(Some),
+            Ok(Some(json)) => {
+                if let Some(session) = decode_slot(server, &json)? {
+                    return Ok(Some(session));
+                }
+            }
             Ok(None) => {}
             Err(e) if keychain_unavailable(&e) => {}
             Err(e) => return Err(keychain("reading", server, e)),
@@ -1007,12 +1015,15 @@ impl<'p> ConsoleClient<'p> {
         prompter: &'p dyn Prompter,
     ) -> Result<Self, LauncherError> {
         let base = normalise(server)?;
-        let live = |s: &SavedSession| s.expires_at > Utc::now();
-        let session = match vault.load(&manage_key(&base))?.filter(live) {
+        let live = |s: &SavedSession| s.server == base && s.expires_at > Utc::now();
+        let session = match vault
+            .load(&manage_key(&base))?
+            .filter(|s| s.manage && live(s))
+        {
             Some(session) => session,
             None => vault
                 .load(&base)?
-                .filter(live)
+                .filter(|s| !s.manage && live(s))
                 .ok_or_else(|| LauncherError::NotSignedIn {
                     server: base.clone(),
                 })?,
@@ -2250,6 +2261,48 @@ mod tests {
         assert!(!files.delete("http://127.0.0.1:8080").unwrap());
         assert!(files.load("http://127.0.0.1:8080").unwrap().is_none());
         assert!(files.load("https://broker.example.com").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_case_insensitive_keychain_hit_must_match_the_exact_broker_and_purpose() {
+        let mut saved = session("https://example.com/Team");
+        saved.manage = true;
+        let json = encode(&saved).unwrap();
+        assert!(decode_slot("https://example.com/team#manage", &json)
+            .unwrap()
+            .is_none());
+        assert!(decode_slot("https://example.com/Team", &json)
+            .unwrap()
+            .is_none());
+        assert!(decode_slot(&saved.key(), &json).unwrap().is_some());
+    }
+
+    #[test]
+    fn console_open_rejects_another_broker_before_a_request_can_be_sent() {
+        let selected = "https://example.com/team";
+        let mut wrong = session("https://example.com/Team");
+        wrong.manage = true;
+        wrong.expires_at = Utc::now() + chrono::TimeDelta::hours(1);
+        let vault = MemoryVault::default();
+        vault
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(manage_key(selected), wrong.clone());
+        let prompt = ExpectedPrompt("");
+        assert!(matches!(
+            ConsoleClient::open(&vault, selected, &prompt),
+            Err(LauncherError::NotSignedIn { .. })
+        ));
+        let launch = SavedSession {
+            server: selected.into(),
+            manage: false,
+            ..wrong
+        };
+        vault.save(&launch).unwrap();
+        let client = ConsoleClient::open(&vault, selected, &prompt).unwrap();
+        assert_eq!(client.session().server, selected);
+        assert!(!client.session().manage);
     }
 
     #[test]

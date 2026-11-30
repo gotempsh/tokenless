@@ -117,17 +117,28 @@ the same file.
 ```
 
 After checking the offered access, request enrollment. This block preserves
-a previously saved enrollment when resumed and discards partial responses.
+a previously saved enrollment when resumed. If a previous version of the guide
+saved an unusable response, remove only `enrollment.json` from the invitation
+directory and repeat this step before scanning a new code.
 
 ```sh
 ( cd "${work:?Set work to your invitation directory}" || exit 1
-  if [ ! -f enrollment.json ]; then
+  valid_enrollment() {
+    jq -es 'length == 1 and (.[0] |
+      (.secret | type == "string" and test("^[A-Z2-7]+$")) and
+      (.otpauth_url | type == "string" and startswith("otpauth://totp/")) and
+      (.secret as $seed | .otpauth_url | split("?") | last | split("&") | index("secret=" + $seed) != null)
+    )' "$1" >/dev/null
+  }
+  if [ -f enrollment.json ]; then
+    valid_enrollment enrollment.json
+  else
     pending=$(mktemp ./enrollment.XXXXXXXX) || exit 1
     trap 'rm -f -- "$pending"' EXIT
     broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
     jq '{invite_token, username}' invite.json |
       tokenless api request POST /invites/totp --server "$broker" --anonymous --input - > "$pending" &&
-      jq -e '.secret and .otpauth_url' "$pending" >/dev/null &&
+      valid_enrollment "$pending" &&
       ln "$pending" enrollment.json
   fi )
 ```
@@ -172,9 +183,23 @@ the next code before retrying sign-in on the saved broker:
 ```
 
 If the acceptance response was lost, repeat the invitation inspection above.
-A pending invitation can still be used. For a username conflict, choose an
-unused username and request its enrollment. If inspection cannot confirm the
-outcome, ask the administrator to verify that this invitation was accepted and
+If inspection confirms the invitation is pending and acceptance reported a
+username conflict, use the same directory to choose an unused username:
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  printf 'New username: ' && IFS= read -r username || exit 1
+  pending=$(mktemp ./invite.XXXXXXXX) || exit 1
+  trap 'rm -f -- "$pending"' EXIT
+  jq -e --arg name "$username" 'select(.username != $name and ($name | length > 0)) |
+    .username = $name' invite.json > "$pending" &&
+    rm -f -- enrollment.json && mv -- "$pending" invite.json )
+```
+
+Repeat the enrollment step, scan the new URI for that username, then accept
+using its code. The saved invitation token and broker URL stay the same.
+
+If inspection cannot confirm the outcome, ask the administrator to verify that this invitation was accepted and
 granted access to the intended account. A successful login alone can belong
 to a pre-existing account. After confirming acceptance and signing in, remove
 only `invite.json` and `enrollment.json` from the printed invitation directory,

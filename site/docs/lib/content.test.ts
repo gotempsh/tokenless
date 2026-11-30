@@ -118,10 +118,27 @@ test('resuming invitation enrollment preserves the scanned seed even when offlin
     expect(enroll().exitCode).toBe(1);
     expect(readdirSync(work).sort()).toEqual(['contacted', 'invite.json']);
     rmSync(join(work, 'contacted'));
-    writeFileSync(join(work, 'enrollment.json'), 'original seed');
+    const seed = JSON.stringify({secret: 'ABCDEF', otpauth_url: 'otpauth://totp/user?secret=ABCDEF'});
+    writeFileSync(join(work, 'enrollment.json'), seed);
     expect(enroll().exitCode).toBe(0);
     expect(readdirSync(work).sort()).toEqual(['enrollment.json', 'invite.json']);
-    expect(readFileSync(join(work, 'enrollment.json'), 'utf8')).toBe('original seed');
+    expect(readFileSync(join(work, 'enrollment.json'), 'utf8')).toBe(seed);
+    rmSync(join(work, 'enrollment.json'));
+    const attempt = (reply: string) => Bun.spawnSync(['sh', '-c',
+      'tokenless() { cat >/dev/null; echo "$reply"; }\n' + block[1]], {env: {...process.env, work, reply}});
+    expect(attempt('{"secret":"","otpauth_url":""}').exitCode).toBe(1);
+    expect(readdirSync(work)).toEqual(['invite.json']);
+    expect(attempt(seed).exitCode).toBe(0);
+    const rename = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
+      .find(([, script]) => script.includes("New username:"));
+    if (!rename) throw new Error('Missing username conflict recovery');
+    const change = Bun.spawnSync(['sh', '-c', rename[1]], {env: {...process.env, work}, stdin: Buffer.from('new-user\n')});
+    expect(change.exitCode).toBe(0);
+    expect(readdirSync(work)).toEqual(['invite.json']);
+    expect(JSON.parse(readFileSync(join(work, 'invite.json'), 'utf8'))).toEqual({
+      broker: 'https://original.example', invite_token: 'fixture', username: 'new-user',
+    });
+    expect(attempt(seed).exitCode).toBe(0);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

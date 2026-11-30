@@ -376,6 +376,11 @@ impl DataPlane {
         self.snapshot.load().as_ref().map(|s| s.version)
     }
 
+    /// Monotonic deadline for the policy currently in force.
+    pub fn lease_deadline(&self) -> Option<std::time::Instant> {
+        self.snapshot.load().as_ref().map(|s| s.lease_deadline)
+    }
+
     pub fn lease_valid(&self) -> bool {
         self.snapshot
             .load()

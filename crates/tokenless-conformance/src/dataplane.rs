@@ -521,6 +521,10 @@ impl Harness {
         let snapshot = self.snapshot(CHECK).await?;
         // Verify the live tunnel before installation. A prompt cut can leave
         // zero connections for session_cut to observe after publication.
+        let previous_deadline = self
+            .dataplane
+            .lease_deadline()
+            .ok_or_else(|| fail(CHECK, "no policy lease before revocation"))?;
         let before = self
             .dataplane
             .session_cut(minted.session.id, minted.session.expires_at, Duration::ZERO)
@@ -531,12 +535,19 @@ impl Harness {
             "the tunnel was not open before revocation was installed: {before:?}"
         );
         let version = self.install_snapshot(CHECK, &snapshot)?;
+        let installed_while_previous_lease_live = std::time::Instant::now() < previous_deadline;
         let (cut, closed) = tokio::join!(
             self.dataplane
                 .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
             closes_within(tls, CUT_BOUND),
         );
-        confirm_revocation_cut(version, cut, closed, self.dataplane.lease_valid())?;
+        confirm_revocation_cut(
+            version,
+            cut,
+            closed,
+            installed_while_previous_lease_live,
+            self.dataplane.lease_valid(),
+        )?;
         binding.revoke();
         Ok(())
     }
@@ -916,6 +927,7 @@ fn confirm_revocation_cut(
     version: u64,
     cut: Result<tokenless_dataplane::CutReport, DataPlaneError>,
     closed: bool,
+    installed_while_previous_lease_live: bool,
     lease_valid: bool,
 ) -> Result<(), ConformanceFailure> {
     const CHECK: &str = "revoking_cuts_open_traffic";
@@ -931,8 +943,8 @@ fn confirm_revocation_cut(
     );
     check!(
         CHECK,
-        lease_valid,
-        "the policy lease expired before the revocation cut could be confirmed"
+        installed_while_previous_lease_live && lease_valid,
+        "a policy lease expired before the revocation cut could be confirmed"
     );
     Ok(())
 }
@@ -990,7 +1002,8 @@ mod tests {
             connections_closed: 1,
             waited: Duration::from_secs(2),
         };
-        assert!(confirm_revocation_cut(1, Ok(cut.clone()), true, false).is_err());
-        assert!(confirm_revocation_cut(1, Ok(cut), true, true).is_ok());
+        assert!(confirm_revocation_cut(1, Ok(cut.clone()), true, false, true).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut.clone()), true, true, false).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut), true, true, true).is_ok());
     }
 }
