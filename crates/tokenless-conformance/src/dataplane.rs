@@ -52,6 +52,7 @@ use tokenless_core::git::GitScope;
 use tokenless_core::ids::{NodeId, RuleId, VaultId};
 use tokenless_core::protocol::AuditBatch;
 use tokenless_core::seal::{encode_public_key, SealPublicKey, SealSecretKey};
+use tokenless_core::snapshot::SignedSnapshot;
 use tokenless_dataplane::audit::AuditShipper;
 use tokenless_dataplane::capabilities::CAPABILITIES;
 use tokenless_dataplane::state::NodeKeys;
@@ -350,14 +351,25 @@ impl Harness {
     /// Builds the node's snapshot from the control services and installs
     /// it, as the embedder does after each mint and revocation.
     async fn install(&self, check: &'static str) -> Result<u64, ConformanceFailure> {
-        let snapshot = self
-            .control
+        let snapshot = self.snapshot(check).await?;
+        self.install_snapshot(check, &snapshot)
+    }
+
+    async fn snapshot(&self, check: &'static str) -> Result<SignedSnapshot, ConformanceFailure> {
+        self.control
             .nodes
             .build_snapshot(&self.node)
             .await
-            .map_err(|e| fail(check, format!("building the snapshot: {e}")))?;
+            .map_err(|e| fail(check, format!("building the snapshot: {e}")))
+    }
+
+    fn install_snapshot(
+        &self,
+        check: &'static str,
+        snapshot: &SignedSnapshot,
+    ) -> Result<u64, ConformanceFailure> {
         self.installer
-            .install(&snapshot)
+            .install(snapshot)
             .map_err(|e| fail(check, format!("installing the snapshot: {e}")))
     }
 
@@ -506,21 +518,60 @@ impl Harness {
             .revoke(&self.host, &minted.session.id)
             .await
             .map_err(|e| fail(CHECK, format!("revoking the session: {e}")))?;
-        self.install(CHECK).await?;
-        let cut = self
+        let snapshot = self.snapshot(CHECK).await?;
+        // Verify the live tunnel before installation. A prompt cut can leave
+        // zero connections for session_cut to observe after publication.
+        let before = self
             .dataplane
-            .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND)
+            .session_cut(minted.session.id, minted.session.expires_at, Duration::ZERO)
             .await;
         check!(
             CHECK,
-            matches!(&cut, Ok(report) if report.connections_closed >= 1),
-            "session_cut did not report the revoked session's open connection cut within {CUT_BOUND:?}: {cut:?}"
+            matches!(before, Err(DataPlaneError::NotCut { open, revocation_installed: false, .. }) if open > 0),
+            "the tunnel was not open before revocation was installed: {before:?}"
         );
+        let version = self.install_snapshot(CHECK, &snapshot)?;
+        let (cut, closed) = tokio::join!(
+            self.dataplane
+                .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
+            closes_within(tls, CUT_BOUND),
+        );
+        confirm_revocation_cut(version, cut, closed)?;
+        // A tunnel can close under the old lease immediately before the swap.
+        // Check why this connection actually closed, independently of when
+        // the installer returned or the test task was scheduled again.
+        let reason = timeout(Duration::from_secs(5), async {
+            loop {
+                let events = self
+                    .control
+                    .audit
+                    .query_events(
+                        &self.host,
+                        tokenless_control::model::AuditQuery {
+                            vault_id: Some(self.vault),
+                            session_id: Some(minted.session.id),
+                            action_prefix: Some(tokenless_core::snapshot::TUNNEL_CUT_ACTION.into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|e| fail(CHECK, format!("reading tunnel cut audit: {e}")))?;
+                if let Some(event) = events
+                    .items
+                    .into_iter()
+                    .find(|e| e.action == tokenless_core::snapshot::TUNNEL_CUT_ACTION)
+                {
+                    break Ok(event.detail.get("reason").cloned());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| fail(CHECK, "timed out waiting for the tunnel cut audit"))??;
         check!(
             CHECK,
-            self.closes_within_fresh_policy(CHECK, tls, CUT_BOUND)
-                .await?,
-            "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
+            reason.as_deref() == Some(tokenless_dataplane::cut::SessionEnd::Revoked.reason()),
+            "expected the tunnel to close on revocation, observed {reason:?}"
         );
         binding.revoke();
         Ok(())
@@ -897,6 +948,25 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> String {
     String::from_utf8_lossy(&head).into_owned()
 }
 
+fn confirm_revocation_cut(
+    version: u64,
+    cut: Result<tokenless_dataplane::CutReport, DataPlaneError>,
+    closed: bool,
+) -> Result<(), ConformanceFailure> {
+    const CHECK: &str = "revoking_cuts_open_traffic";
+    check!(
+        CHECK,
+        matches!(&cut, Ok(report) if report.snapshot_version == Some(version)),
+        "session_cut did not acknowledge the installed revocation within {CUT_BOUND:?}: {cut:?}"
+    );
+    check!(
+        CHECK,
+        closed,
+        "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
+    );
+    Ok(())
+}
+
 /// Whether the other side closes `stream` within `bound`.
 async fn closes_within(mut stream: impl AsyncRead + AsyncWrite + Unpin, bound: Duration) -> bool {
     let mut buf = [0u8; 1024];
@@ -936,5 +1006,22 @@ impl AuditShipper for ToControl {
                 path: "ingest_audit".into(),
                 reason: e.to_string(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revocation_requires_acknowledgment_of_the_installed_version_and_a_closed_tunnel() {
+        let cut = tokenless_dataplane::CutReport {
+            snapshot_version: Some(1),
+            connections_closed: 1,
+            waited: Duration::from_secs(2),
+        };
+        assert!(confirm_revocation_cut(2, Ok(cut.clone()), true).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut.clone()), false).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut), true).is_ok());
     }
 }

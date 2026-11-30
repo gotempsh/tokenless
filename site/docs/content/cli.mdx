@@ -8,6 +8,7 @@ description: "Every command takes --help for its full list of options."
 | Command | What it does |
 |---|---|
 | `tokenless serve` | Run the control plane (console, management API and node API) and a proxy for this machine. See [Deploy](./deploy.mdx). |
+| `tokenless api routes`, `api request` | Discover management operations and perform console actions using your signed-in session. |
 | `tokenless status` | What is set up here and the command to run next. Start here. |
 | `tokenless vault list`, `service list`, `bundle list` | What you can see in the console's Vaults, Services and Access bundles pages, as a table or `--json`. |
 | `tokenless session list` | Sessions, newest first: the active ones, or every one with `--all`. |
@@ -33,6 +34,194 @@ description: "Every command takes --help for its full list of options."
 | `tokenless mcp` | Print MCP client configuration for a bundle's MCP servers. See [MCP](./mcp.mdx). |
 | `tokenless skill` | Print or install the agent skill. |
 | `tokenless update` | Replace this binary with the latest release. See [Install → Update](./install.mdx#update). |
+
+## Manage the broker from the CLI
+
+Use the named commands above for common workflows. For other console actions,
+`tokenless api routes` lists the methods and paths registered by this version.
+Replace placeholders such as `{rule_id}` with the ID returned by the broker.
+Paths are relative to `/api/v1`. Supply `--server` or set `TOKENLESS_URL` to
+select the broker. Use HTTPS for a remote broker. HTTP is supported on loopback.
+
+```sh
+tokenless login --manage
+tokenless api routes
+tokenless api request GET '/vaults?page=1'
+tokenless api request GET "/vaults/$vault_id/rules"
+tokenless api request GET "/rules/$rule_id" > rule.json
+```
+
+For example, disable the rule you just inspected. Include its revision so
+the broker can detect an intervening edit. A conflict means you should read
+the rule again before applying your change.
+
+```sh
+revision=$(jq -er --arg id "$rule_id" 'select(.id == $id) | .updated_at | strings | select(length > 0)' rule.json) &&
+  jq -n --arg revision "$revision" '{expected_updated_at: $revision, enabled: false}' |
+  tokenless api request PATCH "/rules/$rule_id" --input -
+```
+
+`--input FILE` reads a JSON body from a file. `--input -` reads standard
+input. Use a protected file or the interactive `service add` handoff for
+secrets. Successful responses go to standard output, including one-time
+tokens and downloads such as `GET /ca/interception.pem`. Errors go to
+standard error and the command exits unsuccessfully.
+
+The broker checks the same permissions, vault membership and fresh
+authentication as it does for the console. A management sign-in grants only
+the actions your account already has. For public endpoints, such as
+`GET /auth/sign-in-options`, use `--anonymous`. For a single sign-on login
+use `tokenless login --sso PROVIDER --manage`. For password sign-in, use
+`tokenless login` or `tokenless login --manage` to save the session.
+
+For a proxy session's own operations, pass its token in a protected file.
+These commands operate on the session identified by the token.
+
+```sh
+tokenless api request GET /sessions/self --session-token-file session.token
+tokenless api request POST /sessions/revoke-self --session-token-file session.token
+```
+
+### Accept an invitation with an authenticator
+
+In a private terminal, create the working directory once. Keep its printed
+path so you can resume in the same directory after an interruption.
+
+```sh
+work=$(mktemp -d) && printf 'Invitation directory: %s\n' "$work"
+```
+
+In the same terminal, run this once to enter the invitation token and chosen
+username and the broker URL you intend to join. The file records that URL
+for every subsequent request, including retries from a new shell. Python 3 reads the token privately from the terminal. On a retry,
+use the existing file in the printed directory.
+
+```sh
+( cd "${work:?Set work to your invitation directory}" &&
+  python3 -c 'import getpass, json
+broker = input("Broker URL: ").strip()
+if not broker:
+    raise SystemExit("A broker URL is required")
+data = {"broker": broker, "username": input("Username: "), "invite_token": getpass.getpass("Invitation token: ")}
+with open("invite.json", "x") as f:
+    json.dump(data, f)' )
+```
+
+Inspect the offered access. If the broker is offline, retry this step with
+the same file.
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
+  jq -e '{invite_token}' invite.json |
+    tokenless api request POST /invites/inspect --server "$broker" --anonymous --input - )
+```
+
+After checking the offered access, request enrollment. This block preserves
+a previously saved enrollment when resumed. If a previous version of the guide
+saved an unusable response, remove only `enrollment.json` from the invitation
+directory and repeat this step before scanning a new code. If enrollment rejects
+the username, follow the username correction step below, then repeat enrollment.
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  valid_enrollment() {
+    python3 - "$1" <<'PY'
+import base64, binascii, json, sys
+from urllib.parse import parse_qs, urlsplit
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as saved:
+        enrollment = json.load(saved)
+    seed = enrollment["secret"]
+    uri = urlsplit(enrollment["otpauth_url"])
+    raw = base64.b32decode(seed + "=" * (-len(seed) % 8))
+    params = parse_qs(uri.query, keep_blank_values=True)
+    valid = (len(raw) >= 16 and base64.b32encode(raw).decode().rstrip("=") == seed
+             and uri.scheme == "otpauth" and uri.netloc == "totp" and len(uri.path) > 1
+             and params.get("secret") == [seed] and params.get("digits", ["6"]) == ["6"]
+             and params.get("period", ["30"]) == ["30"]
+             and params.get("algorithm", ["SHA1"]) == ["SHA1"])
+except (ValueError, TypeError, KeyError, AttributeError, OSError, binascii.Error):
+    valid = False
+sys.exit(0 if valid else "Invalid saved TOTP enrollment")
+PY
+  }
+  if [ -f enrollment.json ]; then
+    valid_enrollment enrollment.json
+  else
+    pending=$(mktemp ./enrollment.XXXXXXXX) || exit 1
+    trap 'rm -f -- "$pending"' EXIT
+    broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
+    jq '{invite_token, username}' invite.json |
+      tokenless api request POST /invites/totp --server "$broker" --anonymous --input - > "$pending" &&
+      valid_enrollment "$pending" &&
+      ln "$pending" enrollment.json
+  fi )
+```
+
+In your private terminal, use `jq -r '.otpauth_url' "$work/enrollment.json"`
+to register the saved enrollment with your authenticator. Keep the terminal
+output private. Enter your chosen password and current code when prompted
+below. Both go directly to the CLI through a pipe. If the broker rejects an
+expired code, repeat this block using the same enrollment and a fresh code.
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
+  username=$(jq -er '.username | strings | select(length > 0)' invite.json) || exit 1
+  created=$(python3 -c 'import getpass, json
+with open("invite.json") as f:
+    data = json.load(f)
+    del data["broker"]
+with open("enrollment.json") as f:
+    data["totp_secret"] = json.load(f)["secret"]
+data["password"] = getpass.getpass("New password: ")
+data["totp_code"] = getpass.getpass("Authenticator code: ")
+print(json.dumps(data))' |
+    tokenless api request POST /invites/accept --server "$broker" --anonymous --input -) || exit 1
+  printf '%s\n' "$created" | jq -e --arg name "$username" '
+    .username == $name and .totp_enrolled == true and (.id | type == "string" and length > 0)
+  ' >/dev/null || exit 1
+  printf '%s\n' 'Account created. Wait for your authenticator to display a new code before signing in.'
+  tokenless login --server "$broker" --username="$username" &&
+    rm -- invite.json enrollment.json ) &&
+  rmdir -- "$work" && unset work
+```
+
+Acceptance consumes the authenticator code. If verification fails, wait for
+the next code before retrying sign-in on the saved broker:
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  broker=$(jq -er '.broker | strings | select(length > 0)' invite.json) || exit 1
+  username=$(jq -er '.username | strings | select(length > 0)' invite.json) || exit 1
+  tokenless login --server "$broker" --username="$username" )
+```
+
+If the acceptance response was lost, repeat the invitation inspection above.
+If inspection confirms the invitation is pending, you can correct a username
+rejected during enrollment or already taken at acceptance. Choose an unused
+name of 3–64 lowercase ASCII letters, digits, dots, underscores, or hyphens:
+
+```sh
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  printf 'New username: ' && IFS= read -r username || exit 1
+  pending=$(mktemp ./invite.XXXXXXXX) || exit 1
+  trap 'rm -f -- "$pending"' EXIT
+  jq -e --arg name "$username" 'select(.username != $name and ($name | test("\\A[a-z0-9_.-]{3,64}\\z"))) |
+    .username = $name' invite.json > "$pending" &&
+    rm -f -- enrollment.json && mv -- "$pending" invite.json )
+```
+
+Repeat the enrollment step, scan the new URI for that username, then accept
+using its code. The saved invitation token and broker URL stay the same.
+
+If inspection cannot confirm the outcome, ask the administrator to verify that this invitation was accepted and
+granted access to the intended account. A successful login alone can belong
+to a pre-existing account. After confirming acceptance and signing in, remove
+only `invite.json` and `enrollment.json` from the printed invitation directory,
+then remove the directory if empty.
 
 ## `serve`
 

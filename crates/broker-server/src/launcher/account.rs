@@ -9,14 +9,17 @@
 //! and a fresh authenticator code when an action asks for one. API keys
 //! cannot do these things.
 
+#[cfg(target_os = "linux")]
+mod linux_keyring;
 mod sso;
 pub use sso::{begin_browser_sign_in, BrowserSignIn};
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -115,11 +118,188 @@ pub trait SessionVault: Send + Sync {
     fn delete(&self, server: &str) -> Result<bool, LauncherError>;
 }
 
+/// Coordinate keychain writers across processes regardless of HOME or XDG settings.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn keychain_write_lock() -> Result<Vec<std::fs::File>, LauncherError> {
+    keychain_lock_in(Path::new("/tmp"), nix::unistd::Uid::effective().as_raw())
+}
+
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, LauncherError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let prefix = format!("tokenless-keychain-{uid}");
+    let alternate_prefix = format!("{prefix}-");
+    let primary = parent.join(&prefix);
+    let ready = primary.join("private-lock-ready");
+    let primary_private = || {
+        primary
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    };
+    if primary_private() && ready.is_file() {
+        return lock_in(&primary, "keychain.lock").map(|lock| vec![lock]);
+    }
+    let directories = || -> Result<Vec<PathBuf>, LauncherError> {
+        let mut dirs = Vec::new();
+        let entries = match parent.read_dir() {
+            Ok(entries) => entries,
+            // A search-only parent still permits creating the primary or
+            // opening a private primary created by a concurrent writer.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !primary_private() {
+                    match std::fs::DirBuilder::new().mode(0o700).create(&primary) {
+                        Ok(()) => (),
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::AlreadyExists
+                                && primary_private() => {}
+                        Err(err) => {
+                            return Err(
+                                SessionFiles::io(format!("creating {}", primary.display()))(err),
+                            )
+                        }
+                    }
+                }
+                return Ok(vec![primary.clone()]);
+            }
+            Err(e) => return Err(SessionFiles::io("listing keychain lock directories".into())(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(SessionFiles::io("reading a lock directory entry".into()))?;
+            let name = entry.file_name();
+            if name != prefix.as_str() && !name.to_string_lossy().starts_with(&alternate_prefix) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match path.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(SessionFiles::io(format!("checking {}", path.display()))(
+                        err,
+                    ))
+                }
+            };
+            if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0 {
+                dirs.push(path);
+            }
+        }
+        dirs.sort_unstable();
+        Ok(dirs)
+    };
+    let mut dirs = directories()?;
+    if dirs.is_empty() {
+        match std::fs::DirBuilder::new().mode(0o700).create(&primary) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if directories()?.is_empty() {
+                    let _private_dir = tempfile::Builder::new()
+                        .prefix(&alternate_prefix)
+                        .permissions(std::fs::Permissions::from_mode(0o700))
+                        .tempdir_in(parent)
+                        .map_err(SessionFiles::io(
+                            "creating a private keychain lock directory".into(),
+                        ))?
+                        .keep();
+                }
+            }
+            Err(e) => {
+                return Err(SessionFiles::io(format!("creating {}", primary.display()))(
+                    e,
+                ))
+            }
+        }
+        dirs = directories()?;
+    }
+    if dirs.is_empty() {
+        return Err(LauncherError::config(
+            "the private keychain lock directory disappeared during setup",
+        ));
+    }
+    // Concurrent first writers can create alternatives. Once published, the
+    // directories persist. A later writer sees the earlier writer's lock;
+    // acquiring them in the same order also prevents a cycle.
+    let locks: Vec<_> = dirs
+        .iter()
+        .map(|dir| lock_in(dir, "keychain.lock"))
+        .collect::<Result<_, _>>()?;
+    // Publish the direct path only when no older alternative needs locking.
+    // A later initializer will see this persistent primary in its own scan.
+    if dirs.len() == 1 && dirs[0] == primary {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&ready)
+            .map_err(SessionFiles::io(
+                "marking the primary keychain lock ready".into(),
+            ))?;
+    }
+    Ok(locks)
+}
+
+#[cfg(not(unix))]
+fn keychain_write_lock() -> Result<std::fs::File, LauncherError> {
+    let home = std::env::home_dir().ok_or_else(|| {
+        LauncherError::config("cannot locate the OS user profile for the session-store lock")
+    })?;
+    lock_in(&home.join(".tokenless"), "keychain.lock")
+}
+
+fn lock_in(dir: &Path, name: &str) -> Result<std::fs::File, LauncherError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(SessionFiles::io(format!("creating {}", dir.display())))?;
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Keep the same inode between invocations. Closing the handle releases the
+    // kernel lock, including if a process is interrupted during a write.
+    let file = options
+        .open(&path)
+        .map_err(SessionFiles::io(format!("opening {}", path.display())))?;
+    file.lock()
+        .map_err(SessionFiles::io(format!("locking {}", path.display())))?;
+    Ok(file)
+}
+
 /// The OS keychain: the macOS Keychain, the Linux kernel keyring or the
 /// Windows Credential Manager.
 pub struct Keychain;
 
 impl Keychain {
+    // Probe availability without decoding the old credential. Login and local
+    // logout must be able to replace or remove even an unreadable entry.
+    #[cfg(any(test, not(target_os = "linux")))]
+    fn contains(entry: &keyring::Entry) -> Result<bool, keyring::Error> {
+        match entry.get_secret() {
+            Ok(bytes) => {
+                drop(Zeroizing::new(bytes));
+                Ok(true)
+            }
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_entry(key: &str) -> Result<bool, keyring::Error> {
+        Self::contains(&keyring::Entry::new(KEYCHAIN_SERVICE, key)?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn get(server: &str) -> Result<Option<Zeroizing<String>>, keyring::Error> {
         match keyring::Entry::new(KEYCHAIN_SERVICE, server)?.get_password() {
             Ok(json) => Ok(Some(Zeroizing::new(json))),
@@ -128,10 +308,12 @@ impl Keychain {
         }
     }
 
-    fn set(server: &str, json: &str) -> Result<(), keyring::Error> {
+    #[cfg(not(target_os = "linux"))]
+    fn set(server: &str, json: &str, _expires_at: DateTime<Utc>) -> Result<(), keyring::Error> {
         keyring::Entry::new(KEYCHAIN_SERVICE, server)?.set_password(json)
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn remove(server: &str) -> Result<bool, keyring::Error> {
         match keyring::Entry::new(KEYCHAIN_SERVICE, server)?.delete_credential() {
             Ok(()) => Ok(true),
@@ -149,6 +331,52 @@ fn keychain_unavailable(e: &keyring::Error) -> bool {
         e,
         keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)
     )
+}
+
+// If the keychain goes offline after the availability probe, continue with
+// the separately locked file store. Other errors still belong to this entry.
+fn keychain_outcome<T>(
+    key: &str,
+    operation: &'static str,
+    result: Result<T, keyring::Error>,
+) -> Result<Option<T>, LauncherError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if keychain_unavailable(&e) => Ok(None),
+        Err(e) => Err(keychain(operation, key, e)),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_keychain_entry(key: &str, expected: Option<&str>) -> Result<Option<bool>, LauncherError> {
+    match keychain_outcome(key, "reading", Keychain::has_entry(key))? {
+        Some(true) => (),
+        absent => return Ok(absent),
+    }
+    let _lock = keychain_write_lock()?;
+    if let Some(token) = expected {
+        match keychain_outcome(key, "reading", Keychain::get(key))? {
+            None => return Ok(None),
+            Some(Some(json)) if decode(key, &json)?.token == token => (),
+            _ => return Ok(Some(false)),
+        }
+    }
+    keychain_outcome(key, "removing", Keychain::remove(key))
+}
+
+#[cfg(target_os = "linux")]
+use linux_keyring::remove_keychain_entry;
+
+fn removal_result(
+    key: &str,
+    expected: Option<&str>,
+    keychain: Option<bool>,
+    file_removed: bool,
+) -> Result<bool, LauncherError> {
+    if expected.is_some() && keychain.is_none() && !file_removed {
+        return Err(LauncherError::config(format!("keychain unavailable while removing the revoked sign-in for {key}; local cleanup could not be confirmed")));
+    }
+    Ok(keychain == Some(true) || file_removed)
 }
 
 fn keychain(operation: &'static str, server: &str, e: keyring::Error) -> LauncherError {
@@ -177,20 +405,31 @@ fn decode(server: &str, json: &str) -> Result<SavedSession, LauncherError> {
     })
 }
 
+// OS keychains may compare names case-insensitively. URL paths and session
+// purposes are part of the credential boundary on every backend.
+fn decode_slot(key: &str, json: &str) -> Result<Option<SavedSession>, LauncherError> {
+    let session = decode(key, json)?;
+    Ok((session.key() == key).then_some(session))
+}
+
 impl SessionVault for Keychain {
     fn load(&self, server: &str) -> Result<Option<SavedSession>, LauncherError> {
         match Self::get(server).map_err(|e| keychain("reading", server, e))? {
-            Some(json) => decode(server, &json).map(Some),
+            Some(json) => decode_slot(server, &json),
             None => Ok(None),
         }
     }
 
     fn save(&self, session: &SavedSession) -> Result<(), LauncherError> {
-        Self::set(&session.key(), &encode(session)?)
+        #[cfg(not(target_os = "linux"))]
+        let _lock = keychain_write_lock()?;
+        Self::set(&session.key(), &encode(session)?, session.expires_at)
             .map_err(|e| keychain("saving", &session.server, e))
     }
 
     fn delete(&self, server: &str) -> Result<bool, LauncherError> {
+        #[cfg(not(target_os = "linux"))]
+        let _lock = keychain_write_lock()?;
         Self::remove(server).map_err(|e| keychain("removing", server, e))
     }
 }
@@ -247,24 +486,24 @@ impl SessionVault for SessionFiles {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Self::io(format!("reading {}", path.display()))(e)),
         };
-        let session = decode(server, &json)?;
-        // Two servers whose names differ only in punctuation share a file
-        // name; never hand one server's session to the other.
-        Ok((session.key() == server).then_some(session))
+        decode_slot(server, &json)
     }
 
     fn save(&self, session: &SavedSession) -> Result<(), LauncherError> {
+        let _lock = lock_in(&self.dir, "files.lock")?;
+        self.save_locked(session)
+    }
+
+    fn delete(&self, server: &str) -> Result<bool, LauncherError> {
+        let _lock = lock_in(&self.dir, "files.lock")?;
+        self.delete_locked(server)
+    }
+}
+
+impl SessionFiles {
+    fn save_locked(&self, session: &SavedSession) -> Result<(), LauncherError> {
         use std::io::Write;
         let json = encode(session)?;
-        let mut dir = std::fs::DirBuilder::new();
-        dir.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
-        }
-        dir.create(&self.dir)
-            .map_err(Self::io(format!("creating {}", self.dir.display())))?;
         let path = self.path(&session.key());
         let tmp = path.with_extension("tmp");
         // A leftover temporary file may have wider permissions; the mode
@@ -290,7 +529,7 @@ impl SessionVault for SessionFiles {
         std::fs::rename(&tmp, &path).map_err(Self::io(format!("replacing {}", path.display())))
     }
 
-    fn delete(&self, server: &str) -> Result<bool, LauncherError> {
+    fn delete_locked(&self, server: &str) -> Result<bool, LauncherError> {
         let path = self.path(server);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
@@ -340,36 +579,60 @@ impl SessionStore {
 
     /// Saves the session and says where it went.
     pub fn store(&self, session: &SavedSession) -> Result<Stored, LauncherError> {
+        let key = session.key();
+        // A file-only installation can work even with no OS account profile.
+        if let Err(e) = Keychain::has_entry(&key) {
+            if keychain_unavailable(&e) {
+                return self.store_file(session, e);
+            }
+            return Err(keychain("reading", &key, e));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _lock = keychain_write_lock()?;
         let json = encode(session)?;
-        match Keychain::set(&session.key(), &json) {
+        match Keychain::set(&key, &json, session.expires_at) {
             Ok(()) => {
                 // A file from a time without a keychain is now stale.
                 if let Some(files) = &self.files {
-                    files.delete(&session.key())?;
+                    if files.path(&key).try_exists().map_err(SessionFiles::io(
+                        "checking for a previous session file".into(),
+                    ))? {
+                        files.delete(&key)?;
+                    }
                 }
                 Ok(Stored::Keychain)
             }
-            Err(e) if keychain_unavailable(&e) => {
-                let reason = e.to_string();
-                let files = self.files(&session.server, e)?;
-                files.save(session)?;
-                Ok(Stored::File {
-                    path: files.path(&session.key()),
-                    reason,
-                })
-            }
+            Err(e) if keychain_unavailable(&e) => self.store_file(session, e),
             Err(e) => Err(keychain("saving", &session.server, e)),
         }
+    }
+
+    fn store_file(
+        &self,
+        session: &SavedSession,
+        e: keyring::Error,
+    ) -> Result<Stored, LauncherError> {
+        let reason = e.to_string();
+        let files = self.files(&session.server, e)?;
+        files.save(session)?;
+        Ok(Stored::File {
+            path: files.path(&session.key()),
+            reason,
+        })
+    }
+}
+
+fn load_keychain_session(key: &str) -> Result<Option<SavedSession>, LauncherError> {
+    match keychain_outcome(key, "reading", Keychain::get(key))?.flatten() {
+        Some(json) => decode_slot(key, &json),
+        None => Ok(None),
     }
 }
 
 impl SessionVault for SessionStore {
     fn load(&self, server: &str) -> Result<Option<SavedSession>, LauncherError> {
-        match Keychain::get(server) {
-            Ok(Some(json)) => return decode(server, &json).map(Some),
-            Ok(None) => {}
-            Err(e) if keychain_unavailable(&e) => {}
-            Err(e) => return Err(keychain("reading", server, e)),
+        if let Some(session) = load_keychain_session(server)? {
+            return Ok(Some(session));
         }
         match &self.files {
             Some(files) => files.load(server),
@@ -382,16 +645,36 @@ impl SessionVault for SessionStore {
     }
 
     fn delete(&self, server: &str) -> Result<bool, LauncherError> {
-        let in_keychain = match Keychain::remove(server) {
-            Ok(removed) => removed,
-            Err(e) if keychain_unavailable(&e) => false,
-            Err(e) => return Err(keychain("removing", server, e)),
-        };
-        let in_file = match &self.files {
-            Some(files) => files.delete(server)?,
-            None => false,
-        };
-        Ok(in_keychain || in_file)
+        self.remove(server, None)
+    }
+}
+
+impl SessionStore {
+    /// Remove only matching credentials, including when the keychain and file
+    /// fallback contain different generations of the same sign-in.
+    pub fn forget(&self, session: &SavedSession) -> Result<bool, LauncherError> {
+        self.remove(&session.key(), Some(&session.token))
+    }
+
+    fn remove(&self, key: &str, expected: Option<&str>) -> Result<bool, LauncherError> {
+        let matches = |s: &SavedSession| expected.is_none_or(|token| token == s.token);
+        // Skip locks for absent entries. Re-read any present entry under the
+        // same lock used to replace it before removing it.
+        let keychain = remove_keychain_entry(key, expected);
+        let mut file_removed = false;
+        if let Some(files) = &self.files {
+            if files
+                .path(key)
+                .try_exists()
+                .map_err(SessionFiles::io("checking for a saved session file".into()))?
+            {
+                let _lock = lock_in(&files.dir, "files.lock")?;
+                if expected.is_none() || files.load(key)?.is_some_and(|s| matches(&s)) {
+                    file_removed = files.delete_locked(key)?;
+                }
+            }
+        }
+        removal_result(key, expected, keychain?, file_removed)
     }
 }
 
@@ -442,6 +725,42 @@ struct Problem {
     detail: String,
     #[serde(default)]
     code: String,
+}
+
+impl Problem {
+    /// A proxy can return an arbitrarily large error document, even without Content-Length.
+    async fn read(mut response: reqwest::Response) -> Self {
+        const LIMIT: usize = 16 * 1024;
+        let fallback = Self {
+            title: response
+                .status()
+                .canonical_reason()
+                .unwrap_or("HTTP error")
+                .into(),
+            detail: "the broker returned no readable problem details".into(),
+            code: String::new(),
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Ok(chunk) = response.chunk().await {
+            let Some(chunk) = chunk else {
+                return serde_json::from_slice(&bytes).unwrap_or(fallback);
+            };
+            if chunk.len() > LIMIT - bytes.len() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        fallback
+    }
+}
+
+fn json_request(builder: reqwest::RequestBuilder, body: Option<Bytes>) -> reqwest::RequestBuilder {
+    match body {
+        Some(bytes) => builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes),
+        None => builder,
+    }
 }
 
 fn normalise(server: &str) -> Result<String, LauncherError> {
@@ -543,7 +862,7 @@ pub async fn sign_in(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let problem: Problem = response.json().await.unwrap_or_default();
+        let problem = Problem::read(response).await;
         if problem.code == "second_factor_required" {
             return Ok(SignIn::CodeNeeded);
         }
@@ -609,6 +928,84 @@ pub struct ConsoleClient<'p> {
     prompter: &'p dyn Prompter,
 }
 
+/// Only paths inside the broker management API may carry CLI authentication.
+fn validate_api_path(path: &str) -> Result<(), LauncherError> {
+    let encoded_path = path.split('?').next().unwrap_or_default();
+    let expected = format!("/api/v1{encoded_path}");
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(['#', '\\'])
+        || path.chars().any(char::is_control)
+        || !reqwest::Url::parse(&format!("https://broker.invalid{expected}"))
+            .is_ok_and(|u| u.path() == expected)
+    {
+        return Err(LauncherError::config(
+            "expected a broker-relative API path such as /vaults",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the transport before a raw management operation can send sign-in material.
+pub fn management_base(server: &str) -> Result<String, LauncherError> {
+    sso::secure_base(server)
+}
+
+/// Only the proxy session's own discovery and revocation endpoints accept its bearer.
+pub fn validate_session_route(method: &Method, path: &str) -> Result<(), LauncherError> {
+    validate_api_path(path)?;
+    if !matches!(
+        (method.as_str(), path.split('?').next().unwrap_or_default()),
+        ("GET", "/sessions/self") | ("POST", "/sessions/revoke-self")
+    ) {
+        return Err(LauncherError::config(
+            "--session-token-file is for GET /sessions/self or POST /sessions/revoke-self",
+        ));
+    }
+    Ok(())
+}
+
+/// Call a management endpoint without a person’s saved sign-in.
+pub async fn session_or_public_request(
+    server: &str,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    session_token: Option<&str>,
+) -> Result<reqwest::Response, LauncherError> {
+    let base = management_base(server)?;
+    if session_token.is_some() {
+        validate_session_route(&method, path)?;
+    } else {
+        validate_api_path(path)?;
+    }
+    let req = http_client(&base)?.request(method, format!("{base}/api/v1{path}"));
+    let req = if let Some(token) = session_token {
+        req.bearer_auth(token)
+    } else {
+        req
+    };
+    let response = json_request(req, body)
+        .send()
+        .await
+        .map_err(|e| LauncherError::Http {
+            operation: "calling the management API",
+            url: base,
+            reason: e.without_url().to_string(),
+        })?;
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status().as_u16();
+    let problem = Problem::read(response).await;
+    Err(LauncherError::Api {
+        operation: "calling the management API",
+        status,
+        title: problem.title,
+        detail: problem.detail,
+    })
+}
+
 impl<'p> ConsoleClient<'p> {
     /// The saved session for `server`, or an error saying to sign in. A
     /// live `--manage` sign-in comes first: the other only starts sessions.
@@ -618,12 +1015,15 @@ impl<'p> ConsoleClient<'p> {
         prompter: &'p dyn Prompter,
     ) -> Result<Self, LauncherError> {
         let base = normalise(server)?;
-        let live = |s: &SavedSession| s.expires_at > Utc::now();
-        let session = match vault.load(&manage_key(&base))?.filter(live) {
+        let live = |s: &SavedSession| s.server == base && s.expires_at > Utc::now();
+        let session = match vault
+            .load(&manage_key(&base))?
+            .filter(|s| s.manage && live(s))
+        {
             Some(session) => session,
             None => vault
                 .load(&base)?
-                .filter(live)
+                .filter(|s| !s.manage && live(s))
                 .ok_or_else(|| LauncherError::NotSignedIn {
                     server: base.clone(),
                 })?,
@@ -643,11 +1043,11 @@ impl<'p> ConsoleClient<'p> {
         &self,
         method: &Method,
         path: &str,
-        body: Option<&serde_json::Value>,
+        body: Option<Bytes>,
         operation: &'static str,
     ) -> Result<reqwest::Response, LauncherError> {
         let url = format!("{}/api/v1{path}", self.session.server);
-        let mut request = self
+        let request = self
             .http
             .request(method.clone(), &url)
             .header(
@@ -655,14 +1055,14 @@ impl<'p> ConsoleClient<'p> {
                 format!("{SESSION_COOKIE}={}", self.session.token),
             )
             .header(CSRF_HEADER, &self.session.csrf_token);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        request.send().await.map_err(|e| LauncherError::Http {
-            operation,
-            url,
-            reason: e.to_string(),
-        })
+        json_request(request, body)
+            .send()
+            .await
+            .map_err(|e| LauncherError::Http {
+                operation,
+                url: self.session.server.clone(),
+                reason: e.without_url().to_string(),
+            })
     }
 
     async fn call<T: DeserializeOwned>(
@@ -672,34 +1072,55 @@ impl<'p> ConsoleClient<'p> {
         body: Option<serde_json::Value>,
         operation: &'static str,
     ) -> Result<T, LauncherError> {
+        let bytes = body.map(|value| Bytes::from(value.to_string()));
+        let response = self
+            .request(method, path, bytes, operation)
+            .await
+            .map_err(|error| {
+                // Named commands use this signal to offer sign-in when a saved session has expired.
+                if matches!(&error, LauncherError::Api { status: 401, operation: failed, .. } if *failed == operation) {
+                    LauncherError::NotSignedIn {
+                        server: self.session.server.clone(),
+                    }
+                } else {
+                    error
+                }
+            })?;
+        let text = response.text().await.map_err(|e| LauncherError::Http {
+            operation,
+            url: path.to_string(),
+            reason: e.to_string(),
+        })?;
+        // Some replies (204) have no body.
+        let text = if text.is_empty() { "null" } else { &text };
+        serde_json::from_str(text).map_err(|e| LauncherError::Http {
+            operation,
+            url: path.to_string(),
+            reason: format!("unexpected response body: {e}"),
+        })
+    }
+
+    /// Make a console request with the same session, CSRF and step-up handling as named commands.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Bytes>,
+        operation: &'static str,
+    ) -> Result<reqwest::Response, LauncherError> {
+        validate_api_path(path)?;
         let mut stepped_up = false;
         loop {
-            let response = self.send(&method, path, body.as_ref(), operation).await?;
+            let response = self.send(&method, path, body.clone(), operation).await?;
             let status = response.status();
             if status.is_success() {
-                let text = response.text().await.map_err(|e| LauncherError::Http {
-                    operation,
-                    url: path.to_string(),
-                    reason: e.to_string(),
-                })?;
-                // Some replies (204) have no body.
-                let text = if text.is_empty() { "null" } else { &text };
-                return serde_json::from_str(text).map_err(|e| LauncherError::Http {
-                    operation,
-                    url: path.to_string(),
-                    reason: format!("unexpected response body: {e}"),
-                });
+                return Ok(response);
             }
-            let problem: Problem = response.json().await.unwrap_or_default();
+            let problem = Problem::read(response).await;
             if problem.code == "step_up_required" && !stepped_up {
                 self.step_up().await?;
                 stepped_up = true;
                 continue;
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(LauncherError::NotSignedIn {
-                    server: self.session.server.clone(),
-                });
             }
             return Err(LauncherError::Api {
                 operation,
@@ -715,6 +1136,7 @@ impl<'p> ConsoleClient<'p> {
     async fn step_up(&self) -> Result<(), LauncherError> {
         #[derive(Deserialize)]
         struct Identity {
+            user: UserSummary,
             sso: Option<tokenless_control::service::sso::SsoSignIn>,
         }
         let response = self
@@ -737,20 +1159,25 @@ impl<'p> ConsoleClient<'p> {
                 super::trust::shell_quote(&self.session.server), super::trust::shell_quote(&sso.slug)
             )));
         }
-        let proof = if self.session.totp_enrolled {
+        let proof = if identity.user.totp_enrolled {
             json!({ "code": self.prompter.secret("Authenticator code")?.trim() })
         } else {
             json!({ "password": self.prompter.secret("Password")?.as_str() })
         };
         const OP: &str = "confirming it is you";
         let response = self
-            .send(&Method::POST, "/auth/step-up", Some(&proof), OP)
+            .send(
+                &Method::POST,
+                "/auth/step-up",
+                Some(Bytes::from(proof.to_string())),
+                OP,
+            )
             .await?;
         if response.status().is_success() {
             return Ok(());
         }
         let status = response.status().as_u16();
-        let problem: Problem = response.json().await.unwrap_or_default();
+        let problem = Problem::read(response).await;
         Err(LauncherError::Api {
             operation: OP,
             status,
@@ -956,6 +1383,32 @@ impl<'p> ConsoleClient<'p> {
         self.pages("/auth/sign-ins", "listing your sign-ins").await
     }
 
+    /// Stop as soon as either the target or the current sign-in is identified.
+    pub async fn is_current_sign_in(&self, target: SignInId) -> Result<bool, LauncherError> {
+        for number in 1u64.. {
+            let page: Page<SignInRecord> = self
+                .call(
+                    Method::GET,
+                    &format!("/auth/sign-ins?page={number}&page_size={PAGE_SIZE}"),
+                    None,
+                    "identifying the sign-in being revoked",
+                )
+                .await?;
+            for row in &page.items {
+                if row.id == target || row.current {
+                    return Ok(row.id == target && row.current);
+                }
+            }
+            if page.items.len() < PAGE_SIZE || number.saturating_mul(PAGE_SIZE as u64) >= page.total
+            {
+                break;
+            }
+        }
+        Err(LauncherError::config(
+            "could not identify the current sign-in before revocation",
+        ))
+    }
+
     /// The newest alerts, up to `limit`; only those not acknowledged
     /// unless `all`.
     pub async fn alerts(&self, all: bool, limit: u64) -> Result<Page<Alert>, LauncherError> {
@@ -1017,6 +1470,31 @@ impl<'p> ConsoleClient<'p> {
         self.pages("/users", "listing people").await
     }
 
+    /// Resolve the target with the acting administrator's credentials.
+    pub async fn username_by_id(&self, id: UserId) -> Result<String, LauncherError> {
+        for number in 1u64.. {
+            let page: Page<UserSummary> = self
+                .call(
+                    Method::GET,
+                    &format!("/users?page={number}&page_size={PAGE_SIZE}"),
+                    None,
+                    "identifying the account affected by revocation",
+                )
+                .await?;
+            let last = page.items.len() < PAGE_SIZE
+                || number.saturating_mul(PAGE_SIZE as u64) >= page.total;
+            if let Some(user) = page.items.into_iter().find(|user| user.id == id) {
+                return Ok(user.username);
+            }
+            if last {
+                break;
+            }
+        }
+        Err(LauncherError::config(format!(
+            "could not identify user {id} for saved sign-in cleanup"
+        )))
+    }
+
     /// Someone's sign-ins, for an admin.
     pub async fn user_sign_ins(&self, user: &UserId) -> Result<Vec<SignInRecord>, LauncherError> {
         self.pages(&format!("/users/{user}/sign-ins"), "listing their sign-ins")
@@ -1035,6 +1513,94 @@ impl<'p> ConsoleClient<'p> {
             "signing them out everywhere",
         )
         .await
+    }
+
+    /// Snapshot the opposite local session slot before submitting a revocation.
+    pub fn other_saved_client(
+        &self,
+        vault: &dyn SessionVault,
+    ) -> Result<Option<Self>, LauncherError> {
+        let key = if self.session.manage {
+            self.session.server.clone()
+        } else {
+            manage_key(&self.session.server)
+        };
+        let Some(session) = vault.load(&key)? else {
+            return Ok(None);
+        };
+        if session.server != self.session.server {
+            return Err(LauncherError::config(
+                "the other saved login points to a different broker",
+            ));
+        }
+        Ok(Some(Self {
+            session,
+            http: self.http.clone(),
+            prompter: self.prompter,
+        }))
+    }
+
+    // Revocation acts on server sessions. Either backend can contain a distinct
+    // saved token for the same slot, even when ordinary loading prefers the keychain.
+    pub fn saved_for_cleanup(&self, store: &SessionStore) -> Vec<SavedSession> {
+        let mut sessions = Vec::new();
+        for key in [
+            self.session.server.clone(),
+            manage_key(&self.session.server),
+        ] {
+            let credential = load_keychain_session(&key);
+            let file = store
+                .files
+                .as_ref()
+                .map_or(Ok(None), |files| files.load(&key));
+            for result in [credential, file] {
+                match result {
+                    Ok(Some(session)) if session.server == self.session.server => {
+                        if !sessions.iter().any(|s: &SavedSession| s.key() == key && s.token == session.token) {
+                            sessions.push(session);
+                        }
+                    }
+                    Err(error) => eprintln!("Broker operation succeeded. Could not read a saved sign-in for cleanup: {error}"),
+                    _ => (),
+                }
+            }
+        }
+        sessions
+    }
+
+    /// Recheck both slots after the broker commits. A login saved while the
+    /// request was in flight can itself be among the revoked sessions.
+    pub async fn reconcile_saved_sessions(
+        &self,
+        store: &SessionStore,
+        sessions: Vec<SavedSession>,
+        username: &str,
+    ) {
+        for session in sessions
+            .into_iter()
+            .filter(|session| session.username == username)
+        {
+            let result = async {
+                let candidate = Self {
+                    session,
+                    http: self.http.clone(),
+                    prompter: self.prompter,
+                };
+                match candidate.me().await {
+                    Ok(_) => Ok(()),
+                    Err(LauncherError::NotSignedIn { .. }) => {
+                        store.forget(candidate.session()).map(|_| ())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!(
+                    "Broker operation succeeded. Could not verify local sign-in cleanup: {error}"
+                );
+            }
+        }
     }
 
     /// The signed-in person, which also proves the saved session still works.
@@ -1407,6 +1973,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_keychain_during_removal_allows_file_cleanup() {
+        let unavailable =
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
+        let offline = keychain_outcome::<bool>("broker", "reading", Err(unavailable)).unwrap();
+        assert!(removal_result("broker", Some("revoked"), offline, false).is_err());
+        assert!(removal_result("broker", Some("revoked"), offline, true).unwrap());
+        assert!(!removal_result("broker", Some("revoked"), Some(false), false).unwrap());
+        assert!(keychain_outcome::<bool>(
+            "broker",
+            "removing",
+            Err(keyring::Error::BadEncoding(vec![0xff]))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn damaged_keychain_entries_can_be_replaced_and_removed() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        assert!(!Keychain::contains(&entry).unwrap());
+        entry.set_secret(&[0xff]).unwrap();
+        assert!(entry.get_password().is_err());
+        assert!(Keychain::contains(&entry).unwrap());
+        entry.set_password("replacement").unwrap();
+        assert_eq!(entry.get_password().unwrap(), "replacement");
+        entry.set_secret(&[0xff]).unwrap();
+        assert!(Keychain::contains(&entry).unwrap());
+        entry.delete_credential().unwrap();
+        assert!(!Keychain::contains(&entry).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn established_primary_lock_needs_no_directory_listing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let acquired = keychain_lock_in(tmp.path(), uid).unwrap();
+        let inode = acquired[0].metadata().unwrap().ino();
+        drop(acquired);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let again = keychain_lock_in(tmp.path(), uid);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(again.unwrap()[0].metadata().unwrap().ino(), inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keychain_directory_coordinates_writers_and_refuses_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let public_dir = std::fs::File::open(tmp.path()).unwrap();
+        public_dir.lock().unwrap();
+        let occupied = tmp.path().join(format!("tokenless-keychain-{uid}"));
+        std::os::unix::fs::symlink(tmp.path(), &occupied).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let parent = tmp.path().to_owned();
+        let first_writer = std::thread::spawn(move || sent.send(keychain_lock_in(&parent, uid)));
+        let result = received.recv_timeout(Duration::from_secs(5));
+        drop(public_dir);
+        first_writer.join().unwrap().unwrap();
+        let lock = result
+            .expect("first login must not wait on a public directory lock")
+            .unwrap();
+        std::fs::remove_file(occupied).unwrap();
+        let parent = tmp.path().to_owned();
+        let other = std::thread::spawn(move || keychain_lock_in(&parent, uid).unwrap());
+        let first = std::os::unix::fs::MetadataExt::ino(&lock[0].metadata().unwrap());
+        drop(lock);
+        assert_eq!(
+            first,
+            std::os::unix::fs::MetadataExt::ino(&other.join().unwrap()[0].metadata().unwrap())
+        );
+        assert!(!tmp.path().join("keychain.lock").exists());
+    }
+
+    #[test]
     fn the_node_api_is_on_8443_of_the_same_host() {
         assert_eq!(
             default_control_url("http://127.0.0.1:8080").unwrap(),
@@ -1469,6 +2113,202 @@ mod tests {
         }
     }
 
+    async fn serve_test_api(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reconciliation_removes_a_revoked_file_hidden_by_a_live_keychain_login() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let (base, task) = serve_test_api(Router::new().route(
+            "/api/v1/auth/me",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = SessionFiles::new(dir.path());
+        let store = SessionStore::new(Some(SessionFiles::new(dir.path())));
+        for manage in [false, true] {
+            let active = SavedSession {
+                manage,
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                ..session(&base)
+            };
+            if let Err(error) = Keychain::has_entry(&active.key()) {
+                assert!(keychain_unavailable(&error), "{error}");
+                task.abort();
+                return;
+            }
+            assert_eq!(store.store(&active).unwrap(), Stored::Keychain);
+            let revoked = SavedSession {
+                username: "other".into(),
+                token: "revoked-fixture".into(),
+                ..active.clone()
+            };
+            files.save(&revoked).unwrap();
+            let client = ConsoleClient::open(&store, &base, &ExpectedPrompt("unused")).unwrap();
+            let saved = client.saved_for_cleanup(&store);
+            client
+                .reconcile_saved_sessions(&store, saved, &revoked.username)
+                .await;
+            assert!(files.load(&revoked.key()).unwrap().is_none());
+            assert_eq!(
+                store.load(&active.key()).unwrap().unwrap().token,
+                active.token
+            );
+            store.delete(&active.key()).unwrap();
+        }
+        task.abort();
+    }
+
+    struct ExpectedPrompt(&'static str);
+
+    impl Prompter for ExpectedPrompt {
+        fn secret(&self, label: &str) -> Result<Zeroizing<String>, LauncherError> {
+            assert_eq!(label, self.0);
+            Ok(Zeroizing::new("test-proof".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn step_up_uses_current_enrollment_in_both_directions() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        for enrolled in [true, false] {
+            let app = Router::new()
+                .route("/api/v1/auth/me", get(move || async move {
+                    Json(json!({"user": {"id":UserId::new(), "username":"operator", "role":"admin",
+                        "created_at":Utc::now(),"totp_enrolled":enrolled}}))
+                }))
+                .route("/api/v1/auth/step-up", post(move |Json(proof): Json<serde_json::Value>| async move {
+                    let field = if enrolled { "code" } else { "password" };
+                    assert_eq!(proof, json!({(field):"test-proof"}));
+                    axum::http::StatusCode::NO_CONTENT
+                }));
+            let (base, task) = serve_test_api(app).await;
+            let prompt = ExpectedPrompt(if enrolled {
+                "Authenticator code"
+            } else {
+                "Password"
+            });
+            let mut saved = session(&base);
+            saved.totp_enrolled = !enrolled;
+            let client = ConsoleClient {
+                http: http_client(&base).unwrap(),
+                session: saved,
+                prompter: &prompt,
+            };
+            client.step_up().await.unwrap();
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn both_request_modes_stop_reading_an_oversized_chunked_problem() {
+        use axum::{body::Body, http::StatusCode, routing::get, Router};
+        use futures_util::{stream, StreamExt};
+        let app = Router::new().route(
+            "/api/v1/error",
+            get(|| async {
+                // No Content-Length and no end-of-stream. The reader must stop at its byte limit.
+                let chunks =
+                    stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 32 * 1024]))])
+                        .chain(stream::pending());
+                (StatusCode::BAD_GATEWAY, Body::from_stream(chunks))
+            }),
+        );
+        let (base, task) = serve_test_api(app).await;
+        let client = ConsoleClient {
+            http: http_client(&base).unwrap(),
+            session: session(&base),
+            prompter: &ExpectedPrompt("unused"),
+        };
+        for anonymous in [true, false] {
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                if anonymous {
+                    session_or_public_request(&base, Method::GET, "/error", None, None).await
+                } else {
+                    client
+                        .request(Method::GET, "/error", None, "testing error handling")
+                        .await
+                }
+            })
+            .await
+            .expect("the error reader waited for an unbounded body");
+            assert!(matches!(
+                result,
+                Err(LauncherError::Api { status: 502, .. })
+            ));
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn public_device_login_refuses_remote_http_before_connecting() {
+        for path in ["/auth/cli/start", "/auth/cli/poll"] {
+            let error = session_or_public_request(
+                "http://broker.example.invalid",
+                Method::POST,
+                path,
+                Some(Bytes::from_static(b"{}")),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("requires HTTPS"));
+        }
+        assert!(management_base("http://127.0.0.1:8080").is_ok());
+    }
+
+    #[test]
+    fn a_concurrent_login_waits_for_the_session_write_lock_and_survives_stale_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = std::sync::Arc::new(SessionFiles::new(dir.path()));
+        let old = session(&format!("https://{}.example.invalid", uuid::Uuid::new_v4()));
+        files.save(&old).unwrap();
+        let mut replacement = old.clone();
+        replacement.token = "replacement".into();
+        let lock = lock_in(&files.dir, "files.lock").unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let files = files.clone();
+            move || {
+                started_tx.send(()).unwrap();
+                files.save(&replacement).unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+        started_rx.recv().unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(lock);
+        writer.join().unwrap();
+        let store = SessionStore::new(Some(SessionFiles::new(dir.path())));
+        // An offline keychain leaves its copy unconfirmed, even when the file
+        // now belongs to another login. Neither outcome removes the replacement.
+        match store.forget(&old) {
+            Ok(removed) => assert!(!removed),
+            Err(error) => assert!(error
+                .to_string()
+                .contains("keychain unavailable while removing")),
+        }
+        assert_eq!(
+            files.load(&old.key()).unwrap().unwrap().token,
+            "replacement"
+        );
+    }
+
     #[test]
     fn session_files_round_trip_one_file_per_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -1488,6 +2328,48 @@ mod tests {
         assert!(!files.delete("http://127.0.0.1:8080").unwrap());
         assert!(files.load("http://127.0.0.1:8080").unwrap().is_none());
         assert!(files.load("https://broker.example.com").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_case_insensitive_keychain_hit_must_match_the_exact_broker_and_purpose() {
+        let mut saved = session("https://example.com/Team");
+        saved.manage = true;
+        let json = encode(&saved).unwrap();
+        assert!(decode_slot("https://example.com/team#manage", &json)
+            .unwrap()
+            .is_none());
+        assert!(decode_slot("https://example.com/Team", &json)
+            .unwrap()
+            .is_none());
+        assert!(decode_slot(&saved.key(), &json).unwrap().is_some());
+    }
+
+    #[test]
+    fn console_open_rejects_another_broker_before_a_request_can_be_sent() {
+        let selected = "https://example.com/team";
+        let mut wrong = session("https://example.com/Team");
+        wrong.manage = true;
+        wrong.expires_at = Utc::now() + chrono::TimeDelta::hours(1);
+        let vault = MemoryVault::default();
+        vault
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(manage_key(selected), wrong.clone());
+        let prompt = ExpectedPrompt("");
+        assert!(matches!(
+            ConsoleClient::open(&vault, selected, &prompt),
+            Err(LauncherError::NotSignedIn { .. })
+        ));
+        let launch = SavedSession {
+            server: selected.into(),
+            manage: false,
+            ..wrong
+        };
+        vault.save(&launch).unwrap();
+        let client = ConsoleClient::open(&vault, selected, &prompt).unwrap();
+        assert_eq!(client.session().server, selected);
+        assert!(!client.session().manage);
     }
 
     #[test]
@@ -1535,5 +2417,28 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("TOKENLESS_API_KEY"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod api_path_tests {
+    use super::validate_api_path;
+
+    #[test]
+    fn accepts_api_paths_and_queries_only_inside_the_broker() {
+        for path in ["/auth/me", "/vaults?page_size=1", "/templates/a%20b/1"] {
+            assert!(validate_api_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "https://example.test",
+            "//example.test",
+            "/../outside",
+            "/%2e%2e/outside",
+            "/vaults#fragment",
+            "/vaults\\other",
+            "/vaults\n",
+        ] {
+            assert!(validate_api_path(path).is_err(), "{path:?}");
+        }
     }
 }
