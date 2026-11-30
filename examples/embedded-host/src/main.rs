@@ -112,7 +112,7 @@ async fn main() -> Result<(), Error> {
         .await?;
 
     // 2. The data plane, registered as a node of these services.
-    let seal_secret = SealSecretKey::random_from_rng(rand::rngs::OsRng);
+    let seal_secret = SealSecretKey::random();
     let registered = control
         .nodes
         .register_embedded(

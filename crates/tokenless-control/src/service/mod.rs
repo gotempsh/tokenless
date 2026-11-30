@@ -687,7 +687,6 @@ mod tests {
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use rand::rngs::OsRng;
     use tokenless_auth::totp;
     use tokenless_core::authz::Role;
     use tokenless_core::injection::InjectedHeaders;
@@ -2446,7 +2445,7 @@ mod tests {
             .unwrap()
             .pem()
             .unwrap();
-        let seal_secret = SealSecretKey::random_from_rng(OsRng);
+        let seal_secret = SealSecretKey::random();
         let request = EnrollRequest {
             join_token: join.token.clone(),
             node_name: "node-a".into(),
@@ -2869,7 +2868,7 @@ mod tests {
 
         // An embedded data plane: registered without a join token, fed
         // snapshots signed with the key it is given, audited as itself.
-        let seal_secret = SealSecretKey::random_from_rng(OsRng);
+        let seal_secret = SealSecretKey::random();
         let public = encode_public_key(&SealPublicKey::from(&seal_secret));
         let denied = cs
             .nodes
@@ -2954,8 +2953,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let public =
-            encode_public_key(&SealPublicKey::from(&SealSecretKey::random_from_rng(OsRng)));
+        let public = encode_public_key(&SealPublicKey::from(&SealSecretKey::random()));
         let node = cp
             .nodes
             .register_embedded(&a, "embedded", &public)

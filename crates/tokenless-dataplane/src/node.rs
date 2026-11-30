@@ -306,7 +306,7 @@ pub async fn enroll(
     let endpoint = ControlEndpoint::parse(control_url)?;
     let token = JoinToken::parse(join_token)?;
     let (csr_pem, key_pem) = new_csr()?;
-    let seal_secret = SealSecretKey::random_from_rng(rand::rngs::OsRng);
+    let seal_secret = SealSecretKey::random();
     let request = EnrollRequest {
         join_token: join_token.trim().to_string(),
         node_name: node_name.to_string(),

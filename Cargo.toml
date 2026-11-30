@@ -90,7 +90,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 webpki-roots = "1"
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets", "zeroize"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 

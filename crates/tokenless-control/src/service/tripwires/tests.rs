@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use chrono::{TimeDelta, Utc};
-use rand::rngs::OsRng;
 use tokenless_core::audit::{AuditEvent, AuditOutcome};
 use tokenless_core::authz::{Principal, PrincipalKind, Role};
 use tokenless_core::protocol::AuditBatch;
@@ -224,7 +223,7 @@ async fn proxies_get_every_decoy_sealed_and_a_trip_revokes_and_alerts() {
         .create(&host(), &vault, "laptop", TripwireKind::Github)
         .await
         .unwrap();
-    let secret = SealSecretKey::random_from_rng(OsRng);
+    let secret = SealSecretKey::random();
     let node = cs
         .nodes
         .register_embedded(
