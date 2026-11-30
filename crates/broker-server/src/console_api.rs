@@ -163,6 +163,17 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
         // Cleanup lookups are best effort. Their failure must never prevent
         // the requested broker operation from being sent.
+        let reconcile = matches!(
+            (method.as_str(), parts.as_slice()),
+            ("PATCH", ["users", _])
+                | (
+                    "POST",
+                    ["auth", "password" | "authenticator"]
+                        | ["auth", "authenticator", "remove"]
+                        | ["auth", "sign-ins", "revoke-others"]
+                        | ["users", _, "sign-ins", "revoke"]
+                )
+        );
         let mut revokes_current = Ok(false);
         let other_revoked: Result<_, LauncherError> = async {
             match (method.as_str(), parts.as_slice()) {
@@ -241,6 +252,9 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                 Ok(Some(session)) => forget(session),
                 Ok(None) => {}
                 Err(error) => eprintln!("Revocation succeeded. Could not verify the other saved sign-in for cleanup: {error}"),
+            }
+            if reconcile {
+                client.reconcile_saved_sessions(&store).await;
             }
         }
         response

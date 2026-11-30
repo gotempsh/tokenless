@@ -355,6 +355,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keyring",
+ "linux-keyutils",
  "nix",
  "opentelemetry",
  "opentelemetry-appender-tracing",

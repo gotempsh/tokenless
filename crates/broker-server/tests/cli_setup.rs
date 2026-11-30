@@ -1345,6 +1345,14 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
         panic!("password sign-in")
     };
     sessions.save(&manage).unwrap();
+    let reader_route = format!("/users/{}", active["user"]["id"].as_str().unwrap());
+    std::fs::write(&file, r#"{"disabled":true}"#).unwrap();
+    request(&admin, &["PATCH", &reader_route, "--input", path]).await;
+    assert!(sessions.load(&url).unwrap().is_none());
+    assert_eq!(
+        sessions.load(&manage.key()).unwrap().unwrap().token,
+        manage.token
+    );
     // Both a targeted revoke of the other local sign-in and revoke-others
     // leave the caller available and remove the revoked launch credential.
     let only_launch = MemoryVault::default();
@@ -1520,4 +1528,61 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Could not verify"));
     server.abort();
+}
+
+#[tokio::test]
+async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+        Router,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let original = account::SavedSession {
+        server: server.clone(),
+        username: "fixture".into(),
+        manage: true,
+        token: "original-fixture".into(),
+        csrf_token: "csrf-fixture".into(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        totp_enrolled: false,
+    };
+    let cli = Cli::new(&server, &original);
+    let dir = cli.home.path().join(".config/tokenless/sessions");
+    let sessions = account::SessionFiles::new(dir.clone());
+    let replacement = account::SavedSession {
+        token: "replaced-fixture".into(),
+        ..original.clone()
+    };
+    let app = Router::new()
+        .route(
+            "/api/v1/auth/sign-ins/revoke-others",
+            post(move || {
+                account::SessionFiles::new(dir.clone())
+                    .save(&replacement)
+                    .unwrap();
+                async { axum::Json(serde_json::json!({"revoked":1})) }
+            }),
+        )
+        .route(
+            "/api/v1/auth/me",
+            get(|headers: HeaderMap| async move {
+                assert!(headers["cookie"]
+                    .to_str()
+                    .unwrap()
+                    .contains("replaced-fixture"));
+                StatusCode::UNAUTHORIZED
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output =
+        finish(cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"])).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(sessions.load(&original.key()).unwrap().is_none());
+    task.abort();
 }

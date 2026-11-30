@@ -9,6 +9,8 @@
 //! and a fresh authenticator code when an action asks for one. API keys
 //! cannot do these things.
 
+#[cfg(target_os = "linux")]
+mod linux_keyring;
 mod sso;
 pub use sso::{begin_browser_sign_in, BrowserSignIn};
 
@@ -117,21 +119,12 @@ pub trait SessionVault: Send + Sync {
 }
 
 /// Coordinate keychain writers across processes regardless of HOME or XDG settings.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn keychain_write_lock() -> Result<Vec<std::fs::File>, LauncherError> {
-    // A keyring can work without a passwd home (for example, a Linux service account).
-    // Use the fixed system temporary directory so TMPDIR cannot split the lock namespace.
-    let uid = nix::unistd::Uid::effective().as_raw();
-    // Linux PrivateTmp isolates /tmp and /var/tmp while leaving POSIX shared
-    // memory shared with other processes using the same user keyring.
-    #[cfg(target_os = "linux")]
-    let parent = Path::new("/dev/shm");
-    #[cfg(not(target_os = "linux"))]
-    let parent = Path::new("/tmp");
-    keychain_lock_in(parent, uid)
+    keychain_lock_in(Path::new("/tmp"), nix::unistd::Uid::effective().as_raw())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, LauncherError> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -289,6 +282,7 @@ pub struct Keychain;
 impl Keychain {
     // Probe availability without decoding the old credential. Login and local
     // logout must be able to replace or remove even an unreadable entry.
+    #[cfg(any(test, not(target_os = "linux")))]
     fn contains(entry: &keyring::Entry) -> Result<bool, keyring::Error> {
         match entry.get_secret() {
             Ok(bytes) => {
@@ -300,10 +294,12 @@ impl Keychain {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn has_entry(key: &str) -> Result<bool, keyring::Error> {
         Self::contains(&keyring::Entry::new(KEYCHAIN_SERVICE, key)?)
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn get(server: &str) -> Result<Option<Zeroizing<String>>, keyring::Error> {
         match keyring::Entry::new(KEYCHAIN_SERVICE, server)?.get_password() {
             Ok(json) => Ok(Some(Zeroizing::new(json))),
@@ -312,10 +308,12 @@ impl Keychain {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn set(server: &str, json: &str) -> Result<(), keyring::Error> {
         keyring::Entry::new(KEYCHAIN_SERVICE, server)?.set_password(json)
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn remove(server: &str) -> Result<bool, keyring::Error> {
         match keyring::Entry::new(KEYCHAIN_SERVICE, server)?.delete_credential() {
             Ok(()) => Ok(true),
@@ -349,6 +347,7 @@ fn keychain_outcome<T>(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn remove_keychain_entry(key: &str, expected: Option<&str>) -> Result<Option<bool>, LauncherError> {
     match keychain_outcome(key, "reading", Keychain::has_entry(key))? {
         Some(true) => (),
@@ -364,6 +363,9 @@ fn remove_keychain_entry(key: &str, expected: Option<&str>) -> Result<Option<boo
     }
     keychain_outcome(key, "removing", Keychain::remove(key))
 }
+
+#[cfg(target_os = "linux")]
+use linux_keyring::remove_keychain_entry;
 
 fn removal_result(
     key: &str,
@@ -412,12 +414,14 @@ impl SessionVault for Keychain {
     }
 
     fn save(&self, session: &SavedSession) -> Result<(), LauncherError> {
+        #[cfg(not(target_os = "linux"))]
         let _lock = keychain_write_lock()?;
         Self::set(&session.key(), &encode(session)?)
             .map_err(|e| keychain("saving", &session.server, e))
     }
 
     fn delete(&self, server: &str) -> Result<bool, LauncherError> {
+        #[cfg(not(target_os = "linux"))]
         let _lock = keychain_write_lock()?;
         Self::remove(server).map_err(|e| keychain("removing", server, e))
     }
@@ -579,6 +583,7 @@ impl SessionStore {
             }
             return Err(keychain("reading", &key, e));
         }
+        #[cfg(not(target_os = "linux"))]
         let _lock = keychain_write_lock()?;
         let json = encode(session)?;
         match Keychain::set(&session.key(), &json) {
@@ -1497,6 +1502,44 @@ impl<'p> ConsoleClient<'p> {
             http: self.http.clone(),
             prompter: self.prompter,
         }))
+    }
+
+    /// Recheck both slots after the broker commits. A login saved while the
+    /// request was in flight can itself be among the revoked sessions.
+    pub async fn reconcile_saved_sessions(&self, store: &SessionStore) {
+        for key in [
+            self.session.server.clone(),
+            manage_key(&self.session.server),
+        ] {
+            let result = async {
+                let Some(session) = store.load(&key)? else {
+                    return Ok(());
+                };
+                if session.key() != key || session.server != self.session.server {
+                    return Err(LauncherError::config(
+                        "saved sign-in belongs to a different broker or login slot",
+                    ));
+                }
+                let candidate = Self {
+                    session,
+                    http: self.http.clone(),
+                    prompter: self.prompter,
+                };
+                match candidate.me().await {
+                    Ok(_) => Ok(()),
+                    Err(LauncherError::NotSignedIn { .. }) => {
+                        store.forget(candidate.session()).map(|_| ())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!(
+                    "Broker operation succeeded. Could not verify local sign-in cleanup: {error}"
+                );
+            }
+        }
     }
 
     /// The signed-in person, which also proves the saved session still works.

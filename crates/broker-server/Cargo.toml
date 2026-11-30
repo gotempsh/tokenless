@@ -63,6 +63,9 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils = { version = "0.2", features = ["std"] }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["user"] }
 

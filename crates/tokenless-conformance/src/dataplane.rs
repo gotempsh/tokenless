@@ -534,13 +534,13 @@ impl Harness {
         let (cut, closed) = tokio::join!(
             self.dataplane
                 .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
-            self.closes_within_fresh_policy(CHECK, tls, CUT_BOUND),
+            closes_within(tls, CUT_BOUND),
         );
-        check!(CHECK, matches!(&cut, Ok(report) if report.snapshot_version.is_some_and(|v| v >= version)),
+        check!(CHECK, matches!(&cut, Ok(report) if report.snapshot_version == Some(version)),
             "session_cut did not acknowledge the installed revocation within {CUT_BOUND:?}: {cut:?}");
         check!(
             CHECK,
-            closed?,
+            closed,
             "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
         );
         binding.revoke();
