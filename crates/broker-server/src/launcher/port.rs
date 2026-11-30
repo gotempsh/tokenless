@@ -176,9 +176,9 @@ pub fn asks_for_services(head: &[u8]) -> bool {
     method == b"GET" && path == SERVICES_PATH.as_bytes()
 }
 
-async fn reply_json(client: &mut TcpStream, json: &str) {
+async fn reply_json(client: &mut TcpStream, status: &str, json: &str) {
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
         json.len()
     );
     let _ = client.write_all(response.as_bytes()).await;
@@ -255,7 +255,15 @@ async fn handle(
     }
     if to_the_port {
         let listing = services.load_full();
-        reply_json(&mut client, &listing).await;
+        if listing.is_empty() {
+            reply_json(
+                &mut client,
+                "503 Service Unavailable",
+                r#"{"title":"Session discovery unavailable","detail":"The launcher has no service listing for the active session."}"#,
+            ).await;
+        } else {
+            reply_json(&mut client, "200 OK", &listing).await;
+        }
         return;
     }
     let rewritten = match rewrite_head(&head, auth.load().as_str()) {

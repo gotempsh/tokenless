@@ -61,6 +61,30 @@ export function injectionSummary(t: ServiceTemplate): string {
   }
 }
 
+// Rust str::trim uses Unicode White_Space, including NEXT LINE (U+0085).
+function trimDestination(value: string): string {
+  const whitespace = /\p{White_Space}/u;
+  let start = 0;
+  let end = value.length;
+  while (start < end && whitespace.test(value.charAt(start))) start++;
+  while (end > start && whitespace.test(value.charAt(end - 1))) end--;
+  return value.slice(start, end);
+}
+
+/** Match the broker's host spelling while leaving invalid input available for validation. */
+export function distinctDestinations(entries: string[]): string[] {
+  return [...new Set(entries.map(raw => {
+    const entry = trimDestination(raw);
+    const isUrl = entry.startsWith("https://");
+    const authority = isUrl ? trimDestination(entry.slice(8).replace(/\/$/, "")) : entry;
+    const match = /^(\[[0-9A-Fa-f:.]+\]|(?:\*\.)?[A-Za-z0-9.-]+)(?::(\+?\d+))?$/.exec(authority);
+    if (!match?.[1] || (isUrl && authority.includes("*"))) return entry;
+    const port = match[2] === undefined ? 443 : Number(match[2]);
+    if (port < 1 || port > 65535) return entry;
+    return match[1].toLowerCase() + (port === 443 ? "" : `:${port}`);
+  }).filter(entry => entry.length > 0))];
+}
+
 /** Where a credential's requests go, for lists: its override or its template's hosts. */
 export function targetHosts(t: ServiceTemplate | undefined, hostOverride: string[]): string[] {
   if (hostOverride.length) return hostOverride;

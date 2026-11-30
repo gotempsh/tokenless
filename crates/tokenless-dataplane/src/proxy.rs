@@ -1823,6 +1823,24 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_mcp_path_controls_tool_access_in_either_rule_order() {
+        let broad = rule_for(&["/*"], "Bearer fixture");
+        let mut exact = rule_for(&["/mcp"], "Bearer fixture");
+        exact.credential_id = broad.credential_id;
+        exact.allow.mcp_tools = Some(vec![]);
+        assert!(broad.allow.allows_tool("search"));
+        for rules in [[&broad, &exact], [&exact, &broad]] {
+            let RuleChoice::One(selected) =
+                choose_rule(rules.into_iter(), "gitlab.com", 443, "POST", "/mcp", None)
+            else {
+                panic!("expected the exact MCP path to select a single rule");
+            };
+            assert_eq!(selected.id, exact.id);
+            assert!(!selected.allow.allows_tool("search"));
+        }
+    }
+
+    #[test]
     fn rules_that_tie_are_refused_only_when_they_send_different_credentials() {
         let first = rule_for(&["/*"], "Bearer one");
         let other = rule_for(&["/*"], "Basic two");

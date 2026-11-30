@@ -143,6 +143,7 @@ mod tests {
         path: Option<&str>,
     ) -> DiscoveredService {
         DiscoveredService {
+            grant_expires_at: None,
             rule_id: RuleId::new(),
             rule: credential.into(),
             credential: credential.into(),

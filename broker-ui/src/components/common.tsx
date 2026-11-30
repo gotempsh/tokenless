@@ -343,6 +343,7 @@ export function Field({
   htmlFor,
   hint,
   error,
+  errorId,
   className,
   children,
 }: {
@@ -351,6 +352,7 @@ export function Field({
   hint?: ReactNode;
   /** What is wrong with the value, shown instead of the hint. */
   error?: ReactNode;
+  errorId?: string;
   className?: string;
   children: ReactNode;
 }) {
@@ -359,7 +361,7 @@ export function Field({
       <Label htmlFor={htmlFor}>{label}</Label>
       {children}
       {error ? (
-        <p role="alert" className="text-xs text-destructive">
+        <p id={errorId} role="alert" className="text-xs text-destructive">
           {error}
         </p>
       ) : (

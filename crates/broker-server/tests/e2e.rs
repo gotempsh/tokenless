@@ -861,7 +861,7 @@ async fn end_to_end() {
                 bundle: "local-review".into(),
                 ttl_secs: 120,
                 longest: false,
-                request_limit: None,
+                request_limit: Some(1),
                 labels: [("command".to_string(), "e2e".to_string())].into(),
                 renews: None,
             },
@@ -922,23 +922,50 @@ async fn end_to_end() {
             "a client without the port's password got through: {refused:?}"
         );
         let agent = client_through(port.url());
-        let echo: Echo = agent
-            .get(format!("https://localhost:{upstream_port}/via-port"))
-            .header(AUTHORIZATION, CLIENT_SUPPLIED)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let first_request = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = agent
+                    .get(format!("https://localhost:{upstream_port}/via-port"))
+                    .header(AUTHORIZATION, CLIENT_SUPPLIED)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+                    break response.error_for_status().unwrap();
+                }
+                assert!(response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("not provisioned on this node yet"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("provision the limited session on the node");
+        let echo: Echo = first_request.json().await.unwrap();
         assert_eq!(
             echo.authorization.as_deref(),
             Some(format!("Bearer {SAW}").as_str()),
             "the bundle's credential is injected through the session port"
         );
         assert_eq!(echo.proxy_authorization, None);
+
+        // A current broker listing can describe a grant whose last request
+        // was just spent. Only the data plane checks the remaining budget.
+        assert!(launcher.discover(&first_token).await.unwrap().services[0].enabled);
+        let exhausted = agent
+            .get(format!("https://localhost:{upstream_port}/via-port"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(exhausted.headers()["x-broker-error"], "1");
+        assert!(exhausted
+            .text()
+            .await
+            .unwrap()
+            .contains("session request limit of 1 reached"));
 
         // A service added to the bundle while the agent runs: the next
         // renewal mints a session that reaches it, and what the agent can
@@ -979,10 +1006,22 @@ async fn end_to_end() {
             .await
             .unwrap();
         assert_eq!(unasked.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(listed(ask_port().await), ["local-upstream"]);
+        let initial_listing = ask_port().await;
+        assert_eq!(
+            initial_listing["services"][0]["grant_expires_at"],
+            json!(session.expires_at)
+        );
+        assert_eq!(listed(initial_listing), ["local-upstream"]);
         live.renew_now().await.unwrap();
         assert_eq!(live.current.load().rule_ids.len(), 2);
-        let mut after = listed(ask_port().await);
+        let renewed_listing = ask_port().await;
+        for service in renewed_listing["services"].as_array().unwrap() {
+            assert_eq!(
+                service["grant_expires_at"],
+                json!(live.current.load().expires_at)
+            );
+        }
+        let mut after = listed(renewed_listing);
         after.sort();
         assert_eq!(after, ["local-upstream", "local-upstream-read"]);
 
@@ -1034,6 +1073,10 @@ async fn end_to_end() {
         )
         .await
         .unwrap();
+        let supplied_token = current_token(&cut);
+        let supplied = LiveSession::adopt(launcher.clone(), &supplied_token)
+            .await
+            .unwrap();
         let cut_id = cut.current.load().id;
         api.post(&format!("/sessions/{cut_id}/revoke"), json!({}))
             .await;
@@ -1043,6 +1086,30 @@ async fn end_to_end() {
             "{refused}"
         );
         assert_eq!(cut.current.load().id, cut_id, "still the revoked one");
+        // The adopted session port still has its cached rule after revocation.
+        let cache: broker_server::launcher::client::PortServices =
+            serde_json::from_str(&supplied.listing().load_full()).unwrap();
+        assert!(cache.services[0].enabled);
+        assert!(cache.services[0].grant_expires_at.unwrap() > chrono::Utc::now());
+        assert!(matches!(
+            launcher.discover(&supplied_token).await,
+            Err(broker_server::launcher::LauncherError::Api { status: 401, .. })
+        ));
+        eventually(
+            "revocation to reach the proxy",
+            Duration::from_secs(10),
+            || async {
+                connect_status(
+                    proxy,
+                    &format!("localhost:{upstream_port}"),
+                    Some(&supplied_token),
+                )
+                .await
+                    == 407
+            },
+        )
+        .await;
+        assert_eq!(supplied.end().await, 0);
         cut.end().await;
 
         // Self-revocation needs a real session token.

@@ -64,7 +64,7 @@ function TemplateFacts({ t }: { t: ServiceTemplate }) {
         </Fact>
       )}
       {t.host_override.allowed && (
-        <Fact label="Override">Admins may set a custom host{t.host_override.required ? " (required)" : ""}</Fact>
+        <Fact label="Override">Admins may set custom hosts{t.host_override.required ? " (required)" : ""}</Fact>
       )}
     </dl>
   );

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 tokenless contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 name: tokenless
-description: Use when you need to call an API or run a tool that wants an API key or token and TOKENLESS_PROXY is set in your environment, when a tool served through the tokenless MCP gateway is refused, or when asked to run a command with secrets from a tokenless vault. Also use when TOKENLESS_PROXY is not set and the user pastes an API key or token, asks you to put one in a .env file, a config file or a shell profile, or a tool fails for want of one; then offer to keep the key in a tokenless vault instead and set it up with them, starting from `tokenless status`, with the key handed over in a file or the console so you never see it, or when asked to connect this machine to a team's tokenless server. Explains how to see which services you can reach, what to give a tool that insists on a key, how placeholders and `tokenless exec NAME=cb://<service>/<field>` work when a service has them, what the proxy's 401, 403, 407 and 429 answers mean, and how to move a key into a vault.
+description: Set up services in a Tokenless vault from the CLI, including multi-host and multi-field credentials handed directly to the broker in a private file. Use when adding services, connecting a machine to a team's tokenless server, running tools behind TOKENLESS_PROXY or troubleshooting broker and MCP access. Also use when TOKENLESS_PROXY is not set and a tool needs an API key or the user wants to move a key out of chat or a .env file.
 ---
 
 # Working behind tokenless
@@ -23,6 +23,125 @@ port's password: don't print it or copy it anywhere.
 When `TOKENLESS_PROXY` isn't set, you aren't behind it yet: see section 6
 whenever a key comes up.
 
+## Add a service for the user
+
+When asked to connect a service, do the setup yourself using the CLI on the
+machine where the user can edit the handoff file. An existing broker and an
+authorized management login are enough to add a service; a local proxy is
+only needed to use it afterward. This workflow also applies when another
+service in the same vault already works.
+
+1. Run `tokenless status --json`. Use the requested broker, vault and
+   bundle. If the broker was selected with `--server`, pass its URL to each
+   broker command in this workflow. Inspect `tokenless vault list --json`, then
+   `tokenless service list --vault <vault> --json` and
+   `tokenless bundle list --vault <vault> --json`.
+   For an existing service, the lists identify its credential and bundle.
+   Check the service row’s `expires_at` against the current time before reuse.
+   At or after that timestamp, report the credential as expired and needing
+   rotation. Skip reuse for that service until its credential is renewed.
+   A null expiry means no configured deadline.
+   To verify the saved bundle configuration on CLIs with `api request`, read the bundle with
+   `tokenless api request GET /bundles/<bundle-id>`, then read its rules
+   with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled rule
+   in the bundle, including other credentials. For each requested host, port,
+   method and path, identify the matching rules and the credential the proxy
+   would send. For Git, include the request query, repository and operation:
+   a matching Git-scoped rule ranks above ordinary prefixes. Among ordinary
+   paths an exact match wins, followed by the longest matching prefix.
+   If top matches send different credentials, the proxy returns 403. If the
+   winner belongs to another service or metadata cannot resolve a tie,
+   report the requested service’s access as unverified. Never read secrets
+   to settle a tie.
+   For MCP, check only the selected rule’s `allow.mcp_tools`: omission permits
+   every tool and an empty list permits no tool calls. For example, an exact
+   POST /mcp rule with an empty list refuses a call even when POST /* permits
+   every tool. There is no fallback after a tool refusal. For Git, verify
+   `allow.git.repositories` and `allow.git.push`; an omitted `git` scope adds
+   no Git restriction. Check broader access on other matching requests too.
+   On older CLIs, inspect the bundle and its rules in the console or report
+   the scope as unverified. Reuse an existing credential without collecting
+   its secret. Report any scope mismatch before changing access. If the
+   management login is missing or stale, give the user `tokenless login --manage --server <broker-url> --sso <provider-slug>`
+   for SSO or `tokenless login --manage --server <broker-url>` for a local
+   password. Fill in the selected broker URL and configured provider in the
+   command they run in their terminal.
+   A permission denial requires the appropriate vault role.
+2. Run `tokenless service templates <service-or-variable> --json`. Match
+   the authentication scheme and inspect `fields`, `hosts` and
+   `host_override.allowed` / `required`. Keep fixed provider destinations.
+   For a custom service, repeat `--host` once per authorized destination
+   (bare hostname and optional port). Overrides replace the defaults.
+   Resolve an ambiguous destination or bundle before collecting a secret.
+   Never infer an additional recipient from a redirect or a shared domain.
+   Carry the requested access scope across the batch. Use `--read-only` for
+   GET/HEAD access. If the CLI cannot express the requested restriction,
+   stop before creating a broader rule.
+3. Start one file handoff for each missing service only. Skip this step for
+   existing services, including those that still need a rule or bundle change.
+   For adds to the same bundle, finish one add and verify its membership
+   before starting the next. Each add writes the bundle’s rule list.
+   Keep the CLI process alive while the user edits the file. For example,
+   for a read-only custom API:
+
+   ```sh
+   tokenless service add generic-bearer --name reports --vault work --bundle reporting --read-only --host api.example.com --host uploads.example.com --secret-file --json
+   ```
+
+   Tell the user the **actual path printed by the CLI**, the vault and the
+   destinations. Ask them to enter the credential there and save. For Basic
+   auth or other multi-field templates, fill every required named field in
+   that same file. Keep the generated header intact. Never open, inspect,
+   write, or copy its contents. Keep secrets out of chat, arguments,
+   environment variables and logs. Use a fresh, explicit private path outside
+   the project for unrelated handoffs using the same template. If custom hosts are required
+   and the installed CLI lacks `--host`, report the version gap.
+4. Wait for the add to finish. After the last add, read back the saved bundle
+   and check all requested services and their rules together as in step 1
+   (GET and HEAD for HTTP read-only access). Report this as configured for
+   newly minted bundle sessions. Each session keeps the rule IDs it had at mint.
+   For a running workload, run `tokenless session info --json` inside that
+   workload. The session port caches this listing. It can still show a revoked
+   session, including a supplied token, and even fresh broker discovery omits
+   the remaining request budget. Use the listing to check grants. For each
+   matching enabled rule, compare the current time with
+   `grant_expires_at`. At or after that deadline, exclude the rule and repeat
+   rule selection among the session’s remaining grants as in step 1. A broader
+   rule or another credential may now win. If you cannot establish a matching
+   grant’s deadline for the current session from discovery or its mint record,
+   report effective access for that request as unverified.
+
+   To report live access, use the outcome of an authorized request through
+   that workload’s proxy for the requested operation. A success confirms that
+   request at that time and may spend the last available request. A proxy
+   rejection for revocation means the session is unusable. A proxy 429 for
+   an exhausted request limit means the grant exists but the workload has
+   no requests left. Without a live outcome, report the configured grant and
+   leave workload access unverified. Avoid spending a limited request just
+   to check access without the user’s authorization.
+
+   If a new rule is missing and the launcher renews automatically, recheck
+   after its next renewal. Use the original launch configuration for any
+   authorized replacement session. Preserve the broker, identity, vault,
+   bundle and launch restrictions, including the original `--request-limit`
+   (e.g. `--request-limit 10`), TTL, absolute deadlines and bindings. A fresh
+   session gets a fresh request counter. If the budget covers the whole task,
+   carry forward only the remaining allowance. For a supplied token, use its
+   original issuer to obtain an equivalently restricted replacement. If the
+   constraints are unknown or the launcher cannot enforce them, leave the
+   workload in place and report the missing access. Repeat the session check
+   inside the replacement workload.
+   If an older CLI omits the rule, verify it in the vault’s Rules view or report
+   its scope as unverified. Check `test.outcome` and report `no_probe` as unverified upstream.
+   On a timeout or partial save, inspect service and bundle metadata before
+   retrying. If storage failed and the file was retained, use the exact
+   printed path with the same broker, vault, template and destinations.
+   A matching name or retained file alone cannot prove which secret was
+   saved. If the prior write remains uncertain, report the uncertainty and
+   stop. If the CLI reports the credential was saved but a later rule or
+   bundle step failed, repair only that step within the user's permissions.
+   Never blindly start a second add or ask for the token again.
+
 ## 1. See what you can reach
 
 ```sh
@@ -30,7 +149,9 @@ tokenless session info          # readable summary
 tokenless session info --json   # for scripts
 ```
 
-For each service it lists the hosts and the allowed methods and paths.
+For each service it lists the hosts and the allowed methods and paths. Check
+the grant deadline and rule selection as described in the onboarding steps.
+A listed rule alone cannot establish live access.
 Most services stop there. A service lists placeholders only when an admin
 added some to it:
 
@@ -150,7 +271,7 @@ plain-text reason:
 | 403 `no rule in this session allows <METHOD> <path> on <host>` | The host is brokered, but not for this method or path | Don't retry another way. Tell the user which access is missing (method, path, host) so they can widen the rule or the bundle |
 | 403 `no rule in this session covers <host>` | The host isn't in your session and unmatched hosts are blocked | Ask the user to add the service to the bundle |
 | 403 `<host> resolves to <ip>, which is ...` | Egress to that address range is blocked | Ask an admin; don't work around it |
-| 407 `proxy session rejected: ...` | The session expired or was revoked | Tell the user; they create a new session on the bundle's page, or restart the command with `tokenless run --bundle` |
+| 407 `proxy session rejected: ...` | The session expired or was revoked | Use the replacement-session procedure above to preserve the workload’s restrictions |
 | 429 `session request limit of <n> reached` | The session has used all the requests it was minted with | Stop and tell the user; retrying won't help |
 | 503 with `retry-after` | The node hasn't caught up with a new session yet | Retry after the given delay |
 | 502 | The upstream service failed or couldn't be reached | Retrying later may help |
@@ -199,8 +320,9 @@ the commands around it.
 **Start with `tokenless status --json`** (install it first if
 `command -v tokenless` finds nothing). It checks the control plane, the
 sign-in, the services, their access bundle, the proxy and this skill, and
-`next` is the one command to run. Run it again after each step until
-`ready` is true. When `next` is `null`, the check that is not `ok` says
+`next` suggests a setup step. For service onboarding alone, stop after the
+requested service, rule and bundle are verified. For a requested working
+proxy session, recheck status as you complete the relevant steps. When `next` is `null`, the check that is not `ok` says
 what the person has to do.
 
 ```sh
@@ -235,7 +357,7 @@ The steps it leads through:
    tokenless service templates OPENAI_API_KEY --json
    ```
 
-   Then let the person hand the key over in one of two ways. In both,
+   Then let the person hand the key over in the private file by default. In both workflows,
    the key goes from them to tokenless and never through you.
 
    - **A file they fill in.** Run this in the background: it creates a
@@ -250,7 +372,7 @@ The steps it leads through:
      tokenless service add openai --vault personal --bundle my-agent --secret-file --open
      ```
 
-   - **The console.** This prints the console page that adds the service,
+   - **The console, when the user requests it.** This prints the console page that adds the service,
      with the vault and bundle chosen, and waits until they save it there.
      `--open` opens it in their browser.
 
@@ -320,12 +442,10 @@ its own.
   prints the URL to open manually. Both the CLI and server must support
   browser sign-in. If a later sensitive management command asks for fresh
   authentication, repeat the SSO login with `--manage` and retry it.
-- **Services** may already be there, added once for the team. When
-  `status` reports services and an access bundle, skip step 2.
+- **Services** may already be there, added once for the team. Check the requested service and bundle by name.
   `tokenless bundle list --json` shows each bundle and the services it
   reaches, and `service list`, `vault list` and `session list` the rest. When the
-  one you need is missing, they add it (step 2) to a vault they can
-  write, or ask an admin.
+  one requested is missing, add it using the workflow above within their permissions.
 - **A proxy on every machine**, step 3, even with a shared server:
   requests leave through this machine's own proxy. `proxy add` is for
   admins. Anyone else gets "only an admin can see proxies" from `status`
@@ -349,8 +469,8 @@ A command that has no terminal to ask in says so and what to do instead,
 and every other refusal names what is missing (`run tokenless login`, no
 proxy answering, an unknown template), so follow what it says. A refusal
 saying the sign-in "only starts sessions" means the change needs the
-person to run `tokenless login --manage` in their own terminal; ask them,
-and don't ask for it to be kept around once the change is done.
+person to renew their management login in their own terminal using the
+password or SSO command in “Add a service for the user.”
 
 Never try to bypass the broker: no direct connections, no unsetting the
 proxy, no hunting for keys in files. If you need access you don't have, say
