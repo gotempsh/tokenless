@@ -116,3 +116,10 @@ test("host equivalents share a destination while invalid paths survive for valid
     "https://*.example.com", "*.example.com", "[fe80::1]",
   ]);
 });
+
+test("a leading plus on a valid port identifies the same destination", () => {
+  expect(distinctDestinations([
+    "api.example.com", "api.example.com:+443", "https://API.EXAMPLE.COM:+00443/",
+    "[::1]:+8443", "[::1]:8443", "api.example.com:+0", "api.example.com:+65536",
+  ])).toEqual(["api.example.com", "[::1]:8443", "api.example.com:+0", "api.example.com:+65536"]);
+});

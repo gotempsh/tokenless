@@ -39,14 +39,20 @@ service in the same vault already works.
    To verify access on CLIs with `api request`, read the bundle with
    `tokenless api request GET /bundles/<bundle-id>`, then read its rules
    with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled
-   rule for that credential ID: their combined hosts, paths and methods must
-   match the request. One read-only rule can coexist with a broader grant.
+   rule for that credential ID. Compare the access those rules grant together
+   with the request, keeping each rule’s restrictions together. Check
+   `allow.hosts`, `paths` and `methods`. For MCP, check `allow.mcp_tools`:
+   omission permits every tool and an empty list permits no tool calls.
+   For Git, check `allow.git.repositories` and `allow.git.push`: an omitted
+   `git` scope adds no repository or push restriction. A second enabled
+   rule can still permit tools, repositories or operations the first excludes.
    On older CLIs, inspect the bundle and its rules in the console or report
    the scope as unverified. Reuse an existing credential without collecting
-   its secret. Report any scope mismatch before changing access. If the management
-   login is missing or stale, have the user run `tokenless login --manage`
-   privately. A permission denial needs the appropriate vault role; signing
-   in again does not grant it.
+   its secret. Report any scope mismatch before changing access. If the
+   management login is missing or stale, have the user sign in privately:
+   `tokenless login --manage --sso <provider-slug>` for SSO, or
+   `tokenless login --manage` for a local password. Keep the same broker.
+   A permission denial requires the appropriate vault role.
 2. Run `tokenless service templates <service-or-variable> --json`. Match
    the authentication scheme and inspect `fields`, `hosts` and
    `host_override.allowed` / `required`. Keep fixed provider destinations.
@@ -58,8 +64,11 @@ service in the same vault already works.
    GET/HEAD access. If the CLI cannot express the requested restriction,
    stop before creating a broader rule.
 3. Start one file handoff for each missing service only. Skip this step for
-   existing services, including those that still need a rule or bundle change. Keep the CLI process alive
-   while the user edits the file. For example, for a read-only custom API:
+   existing services, including those that still need a rule or bundle change.
+   For adds to the same bundle, finish one add and verify its membership
+   before starting the next. Each add writes the bundle’s rule list.
+   Keep the CLI process alive while the user edits the file. For example,
+   for a read-only custom API:
 
    ```sh
    tokenless service add generic-bearer --name reports --vault work --bundle reporting --read-only --host api.example.com --host uploads.example.com --secret-file --json
@@ -70,13 +79,13 @@ service in the same vault already works.
    auth or other multi-field templates, fill every required named field in
    that same file. Keep the generated header intact. Never open, inspect,
    write, or copy its contents. Keep secrets out of chat, arguments,
-   environment variables and logs. Use a
-   fresh, explicit private path outside the project for simultaneous or
-   unrelated handoffs with the same template. If custom hosts are required
+   environment variables and logs. Use a fresh, explicit private path outside
+   the project for unrelated handoffs using the same template. If custom hosts are required
    and the installed CLI lacks `--host`, report the version gap.
-4. Wait for that process to finish. Check the reported service and bundle. Compare `rule.allow.hosts` and
-   `rule.allow.methods` against the requested scope (GET and HEAD for read-only).
-   For a selected bundle, confirm its service list includes the reported service.
+4. Wait for that process to finish. Check the reported service and bundle. Verify the returned
+   rule’s scope as in step 1 (GET and HEAD for HTTP read-only access).
+   After the last add, read back the selected bundle and confirm that all
+   requested services and their intended rules are present together.
    If an older CLI omits the rule, verify it in the vault’s Rules view or report
    its scope as unverified. Check `test.outcome` and report `no_probe` as unverified upstream.
    On a timeout or partial save, inspect service and bundle metadata before
@@ -413,8 +422,8 @@ A command that has no terminal to ask in says so and what to do instead,
 and every other refusal names what is missing (`run tokenless login`, no
 proxy answering, an unknown template), so follow what it says. A refusal
 saying the sign-in "only starts sessions" means the change needs the
-person to run `tokenless login --manage` in their own terminal; ask them,
-and don't ask for it to be kept around once the change is done.
+person to renew their management login in their own terminal using the
+password or SSO command in “Add a service for the user.”
 
 Never try to bypass the broker: no direct connections, no unsetting the
 proxy, no hunting for keys in files. If you need access you don't have, say

@@ -94,7 +94,7 @@ try {
   await summary.getByRole("button", { name: "Hide all 10000 destinations" }).click();
   assert.equal(await allHosts.count(), 0);
   assert.equal(await summary.getByText(/^service-\d+\.example\.com$/).count(), 8);
-  await input.fill("api.example.com, uploads.example.com:8443\nAPI.EXAMPLE.COM:443, https://api.example.com/");
+  await input.fill("api.example.com, uploads.example.com:8443\nAPI.EXAMPLE.COM:443, https://api.example.com/, api.example.com:+443, uploads.example.com:+8443");
   await advanced.click();
   assert(await summary.getByText("api.example.com", { exact: true }).isVisible());
   assert(await summary.getByText("uploads.example.com:8443").isVisible());

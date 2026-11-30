@@ -66,7 +66,7 @@ export function distinctDestinations(entries: string[]): string[] {
   return [...new Set(entries.map(entry => {
     const isUrl = entry.startsWith("https://");
     const authority = isUrl ? entry.slice(8).replace(/\/$/, "") : entry;
-    const match = /^(\[[0-9A-Fa-f:.]+\]|(?:\*\.)?[A-Za-z0-9.-]+)(?::(\d+))?$/.exec(authority);
+    const match = /^(\[[0-9A-Fa-f:.]+\]|(?:\*\.)?[A-Za-z0-9.-]+)(?::(\+?\d+))?$/.exec(authority);
     if (!match?.[1] || (isUrl && authority.includes("*"))) return entry;
     const port = match[2] === undefined ? 443 : Number(match[2]);
     if (port < 1 || port > 65535) return entry;

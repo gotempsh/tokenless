@@ -533,6 +533,9 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "generic-bearer",
         "--vault",
         "custom",
+        "--bundle",
+        "build-read",
+        "--read-only",
         "--host",
         "api.example.com",
         "--host",
@@ -628,6 +631,15 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         .map(ToString::to_string)
         .collect();
     assert_eq!(hosts, ["api.example.com", "uploads.example.com:8443"]);
+    let first_rule_id = rules[0].id;
+    let bundle = client
+        .bundles(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|bundle| bundle.name == "build-read")
+        .unwrap();
+    assert_eq!(bundle.rule_ids, [first_rule_id]);
 
     // A multi-field service needs only one private handoff. Stand in for
     // the person editing it; the CLI transcript must contain neither value.
@@ -679,6 +691,15 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         .find(|r| r.name == "build")
         .unwrap();
     assert_eq!(report["rule"]["id"], rule.id.to_string());
+    let batch = client
+        .bundles(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|saved| saved.id == bundle.id)
+        .unwrap();
+    assert_eq!(batch.rule_ids.len(), 2);
+    assert!(batch.rule_ids.contains(&first_rule_id) && batch.rule_ids.contains(&rule.id));
     assert_eq!(
         report["rule"]["allow"]["hosts"],
         serde_json::json!(["build.example.com"])
