@@ -348,11 +348,19 @@ impl Keychain {
         slot.publish(json, expires_at, previous)
     }
 
+    // A publish that stopped before retiring the previous login leaves it
+    // behind the replacement: a session-ring link without a persistent ring,
+    // or a legacy prefixed or indexed key. Logout retires every login the
+    // slot still resolves to, not only the first.
     pub(super) fn remove(name: &str) -> keyring::Result<bool> {
-        let Some(key) = lookup(name)? else {
-            return Ok(false);
-        };
-        key.remove()
+        let mut removed = false;
+        for _ in 0..8 {
+            let Some(key) = lookup(name)? else {
+                return Ok(removed);
+            };
+            removed |= key.remove()?;
+        }
+        Ok(removed)
     }
 }
 
@@ -453,6 +461,30 @@ mod tests {
             assert!(search(slot.user, &old_index).unwrap().is_none());
             assert!(Keychain::remove(&name).unwrap());
         }
+    }
+
+    #[test]
+    fn logout_after_an_interrupted_publish_leaves_no_earlier_login() {
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
+        }
+        let slot = Slot::open(&name).unwrap();
+        // The earlier login stays linked in the session ring when a publish
+        // stops before retiring it.
+        slot.native
+            .session
+            .add_key(&slot.native.description, b"earlier")
+            .unwrap();
+        slot.publish("replacement", expiry(), None).unwrap();
+        assert_eq!(
+            Keychain::get(&name).unwrap().unwrap().as_str(),
+            "replacement"
+        );
+
+        assert!(Keychain::remove(&name).unwrap());
+        assert!(Keychain::get(&name).unwrap().is_none());
     }
 
     #[test]

@@ -28,6 +28,19 @@ impl Prompter for NoPrompts {
 
 const GITHUB_TOKEN: &str = "ghp_cliSetupTestToken0123456789abcdefABCD";
 
+/// A scratch directory only its owner can read. `tempdir()` follows the umask,
+/// so files written into it with `std::fs::write` are readable by other local
+/// users; these tests write live passwords and tokens there.
+fn private_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
 /// Every byte under `dir`, to look for plaintext in.
 fn all_bytes(dir: &std::path::Path) -> Vec<u8> {
     let mut out = Vec::new();
@@ -222,6 +235,12 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     .await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("401"));
+    // Revoking the agent session leaves the person's saved sign-in as it was.
+    let saved = account::SessionFiles::new(cli.home.path().join(".config/tokenless/sessions"))
+        .load(&session.key())
+        .unwrap()
+        .expect("the saved sign-in is kept");
+    assert_eq!(saved.token, session.token);
 
     assert!(ApiClient::new(&url, None)
         .unwrap()
@@ -1108,7 +1127,7 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
         );
     }
 
-    let data = tempfile::tempdir().unwrap();
+    let data = private_dir();
     let mut config = ServerConfig::new(data.path());
     config.api_listen = "127.0.0.1:0".parse().unwrap();
     config.node_listen = "127.0.0.1:0".parse().unwrap();
@@ -1633,8 +1652,12 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
     sessions.save(&unrelated).unwrap();
     let probes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let seen = probes.clone();
-    let printed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let wait_for_stdout = printed.clone();
+    // The CLI's stdout goes to a file, so the cleanup probe can check that
+    // the revoke response was written before the probe was sent.
+    let revoke_output = cli.home.path().join("revoke-output.json");
+    let printed_at_probe = revoke_output.clone();
+    let probe_after_output = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let output_seen = probe_after_output.clone();
     let received_html = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let maintenance = received_html.clone();
     let directory_reads = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1670,16 +1693,17 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
             "/api/v1/auth/me",
             get(move |headers: HeaderMap| {
                 let seen = seen.clone();
-                let printed = wait_for_stdout.clone();
+                let printed = std::fs::read(&printed_at_probe).unwrap_or_default();
+                output_seen.store(
+                    printed == br#"{"revoked":1}"#,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 async move {
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert!(headers["cookie"]
                         .to_str()
                         .unwrap()
                         .contains("replaced-fixture"));
-                    tokio::time::timeout(std::time::Duration::from_secs(5), printed.notified())
-                        .await
-                        .unwrap();
                     StatusCode::UNAUTHORIZED
                 }
             }),
@@ -1734,23 +1758,21 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
     assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
     sessions.save(&unrelated).unwrap();
     received_html.store(false, std::sync::atomic::Ordering::SeqCst);
-    let mut child = cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"]);
-    let mut stdout = child.stdout.take().unwrap();
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let expected = br#"{"revoked":1}"#;
-        let mut bytes = vec![0; expected.len()];
-        stdout.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, expected);
-        printed.notify_one();
-    })
-    .await
-    .unwrap();
+    let child = cli
+        .command(&["api", "request", "POST", "/auth/sign-ins/revoke-others"])
+        .stdout(std::fs::File::create(&revoke_output).unwrap())
+        .spawn()
+        .unwrap();
     let output = finish(child).await;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&revoke_output).unwrap(), br#"{"revoked":1}"#);
+    assert!(
+        probe_after_output.load(std::sync::atomic::Ordering::SeqCst),
+        "the cleanup probe reached the broker before the revoke response was printed"
     );
     assert!(sessions.load(&original.key()).unwrap().is_none());
     assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
