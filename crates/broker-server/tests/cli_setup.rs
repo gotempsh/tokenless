@@ -110,6 +110,27 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     assert!(created);
     assert_eq!(bundle.rule_ids, vec![added.rule.id]);
 
+    // Without an API key, `tokenless run` mints with the signed-in session.
+    let launcher = ApiClient::new(
+        &url,
+        Some(Credentials::Session {
+            token: Zeroizing::new(session.token.clone()),
+            csrf_token: session.csrf_token.clone(),
+        }),
+    )
+    .unwrap();
+    let work = launcher.resolve_vault(Some("work")).await.unwrap();
+    assert_eq!(work, added.vault.id);
+    let request = MintRequest {
+        bundle: "code-review".into(),
+        ttl_secs: 300,
+        longest: false,
+        request_limit: None,
+        labels: BTreeMap::new(),
+        renews: None,
+    };
+    let original = launcher.mint(&work, &request).await.unwrap();
+
     // A second service joins the same vault and bundle instead of creating them.
     let second = AddService {
         name: Some("github-read".into()),
@@ -129,6 +150,20 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     let (bundle, created) = again.bundle.as_ref().unwrap();
     assert!(!created);
     assert_eq!(bundle.rule_ids.len(), 2);
+
+    // Session discovery reflects the rule IDs at mint, even after the bundle changes.
+    let original_info = launcher.discover(&original.token).await.unwrap();
+    assert_eq!(original_info.services.len(), 1);
+    assert_eq!(original_info.services[0].rule_id, added.rule.id);
+    let fresh = launcher.mint(&work, &request).await.unwrap();
+    let fresh_info = launcher.discover(&fresh.token).await.unwrap();
+    assert_eq!(fresh_info.services.len(), 2);
+    for id in [added.rule.id, again.rule.id] {
+        assert!(fresh_info
+            .services
+            .iter()
+            .any(|row| row.enabled && row.rule_id == id));
+    }
 
     // The token is stored encrypted: it appears nowhere in the data
     // directory, database and write-ahead log included.
@@ -151,32 +186,6 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     identity.save(&state).unwrap();
     assert!(state.exists());
 
-    // Without an API key, `tokenless run` mints with the signed-in session.
-    let launcher = ApiClient::new(
-        &url,
-        Some(Credentials::Session {
-            token: Zeroizing::new(session.token.clone()),
-            csrf_token: session.csrf_token.clone(),
-        }),
-    )
-    .unwrap();
-    let work = launcher.resolve_vault(Some("work")).await.unwrap();
-    assert_eq!(work, added.vault.id);
-    let minted = launcher
-        .mint(
-            &work,
-            &MintRequest {
-                bundle: "code-review".into(),
-                ttl_secs: 300,
-                longest: false,
-                request_limit: None,
-                labels: BTreeMap::new(),
-                renews: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(!minted.token.is_empty());
     assert!(ApiClient::new(&url, None)
         .unwrap()
         .resolve_vault(Some("work"))

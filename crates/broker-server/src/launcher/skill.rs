@@ -1076,6 +1076,26 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_checks_running_sessions_after_the_bundle_changes() {
+        let instructions = SKILL_MD
+            .split("## 1. See what you can reach")
+            .next()
+            .unwrap();
+        let instructions = instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for step in [
+            "configured for newly minted bundle sessions",
+            "run `tokenless session info --json` inside that workload",
+            "tokenless run --vault <vault> --bundle <bundle> -- <command>",
+            "report its access as unverified",
+        ] {
+            assert!(instructions.contains(step), "missing: {step}");
+        }
+    }
+
+    #[test]
     fn the_skill_moves_keys_into_a_vault_without_seeing_them() {
         // Outside the broker the skill is what suggests tokenless when a key
         // comes up, so its description must say when, and the section must

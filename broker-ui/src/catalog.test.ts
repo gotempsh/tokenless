@@ -138,3 +138,11 @@ test("NEXT LINE padding preserves URL restrictions for form validation", () => {
     "api.example.com", "https://\u0085api.example.com\u0085/",
   ])).toEqual(["https://api.example.com/team", "https://api.example.com?team", "api.example.com"]);
 });
+
+test("trimming large pasted entries scans only their edges", () => {
+  const entry = "api." + " ".repeat(64_000) + "example.com";
+  const start = performance.now();
+  const destinations = distinctDestinations(["\u0085" + entry + "\u0085"]);
+  expect(performance.now() - start).toBeLessThan(1000);
+  expect(destinations).toEqual([entry]);
+});

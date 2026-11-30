@@ -41,7 +41,7 @@ service in the same vault already works.
    At or after that timestamp, report the credential as expired and needing
    rotation. Skip reuse for that service until its credential is renewed.
    A null expiry means no configured deadline.
-   To verify access on CLIs with `api request`, read the bundle with
+   To verify the saved bundle configuration on CLIs with `api request`, read the bundle with
    `tokenless api request GET /bundles/<bundle-id>`, then read its rules
    with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled rule
    in the bundle, including other credentials. For each requested host, port,
@@ -96,10 +96,17 @@ service in the same vault already works.
    environment variables and logs. Use a fresh, explicit private path outside
    the project for unrelated handoffs using the same template. If custom hosts are required
    and the installed CLI lacks `--host`, report the version gap.
-4. Wait for that process to finish. Check the reported service and bundle. Verify effective
-   access against the saved bundle’s rules as in step 1 (GET and HEAD for HTTP read-only access).
-   After the last add, read back the selected bundle and confirm that all
-   requested services and their intended rules are present together.
+4. Wait for the add to finish. After the last add, read back the saved bundle
+   and check all requested services and their rules together as in step 1
+   (GET and HEAD for HTTP read-only access). Report this as configured for
+   newly minted bundle sessions. Each session keeps the rule IDs it had at mint.
+   For a running workload, run `tokenless session info --json` inside that
+   workload and check the enabled rule IDs against the requested scope. If
+   its session lacks a new rule, relaunch from the parent shell with
+   `tokenless run --vault <vault> --bundle <bundle> -- <command>` on the
+   selected broker, without a pre-supplied session token. Repeat the session
+   check inside the new workload. If you cannot inspect
+   the workload’s session, report its access as unverified.
    If an older CLI omits the rule, verify it in the vault’s Rules view or report
    its scope as unverified. Check `test.outcome` and report `no_probe` as unverified upstream.
    On a timeout or partial save, inspect service and bundle metadata before

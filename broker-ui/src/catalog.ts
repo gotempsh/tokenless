@@ -63,7 +63,12 @@ export function injectionSummary(t: ServiceTemplate): string {
 
 // Rust str::trim uses Unicode White_Space, including NEXT LINE (U+0085).
 function trimDestination(value: string): string {
-  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  const whitespace = /\p{White_Space}/u;
+  let start = 0;
+  let end = value.length;
+  while (start < end && whitespace.test(value.charAt(start))) start++;
+  while (end > start && whitespace.test(value.charAt(end - 1))) end--;
+  return value.slice(start, end);
 }
 
 /** Match the broker's host spelling while leaving invalid input available for validation. */
