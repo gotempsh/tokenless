@@ -1039,6 +1039,23 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
     assert!(String::from_utf8_lossy(&invalid_route.stderr).contains("for GET /sessions/self"));
     let catalogue = std::str::from_utf8(&routes.stdout).unwrap();
     assert!(catalogue.contains("POST /auth/login (use tokenless login"));
+    for route in ["/auth/oidc/{slug}/start", "/auth/oidc/callback"] {
+        assert!(catalogue.contains(&format!("GET {route} (use tokenless login --sso")));
+        let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_tokenless"))
+            .args([
+                "api",
+                "request",
+                "GET",
+                &route.replace("{slug}", "example"),
+                "--anonymous",
+                "--server",
+                "http://127.0.0.1:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("tokenless login --sso"));
+    }
     // Fail before contacting the broker or collecting credentials.
     let raw_login = std::process::Command::new(env!("CARGO_BIN_EXE_tokenless"))
         .args([
@@ -1281,6 +1298,34 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
         serde_json::from_slice(&request(&admin, &["GET", "/auth/me"]).await).unwrap();
     assert_eq!(active["user"]["username"], "reader");
     assert_eq!(active["scope"], "launch");
+    // With both slots belonging to the target, both tokens are revoked.
+    let SignIn::Done(manage) = account::sign_in(
+        &url,
+        &initial.username,
+        &initial.password,
+        None,
+        account::SignInFor::Manage,
+    )
+    .await
+    .unwrap() else {
+        panic!("password sign-in")
+    };
+    let SignIn::Done(launch) = account::sign_in(
+        &url,
+        &initial.username,
+        &initial.password,
+        None,
+        account::SignInFor::Launch,
+    )
+    .await
+    .unwrap() else {
+        panic!("password sign-in")
+    };
+    sessions.save(&manage).unwrap();
+    sessions.save(&launch).unwrap();
+    request(&admin, &["POST", &route]).await;
+    assert!(sessions.load(&manage.key()).unwrap().is_none());
+    assert!(sessions.load(&launch.key()).unwrap().is_none());
     server.shutdown();
 }
 
@@ -1362,7 +1407,11 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(sessions.load(&management.key()).unwrap().is_none());
-        assert_eq!(sessions.load(&base).unwrap().unwrap().token, launch.token);
+        if route.starts_with("/users/") {
+            assert!(sessions.load(&base).unwrap().is_none());
+        } else {
+            assert_eq!(sessions.load(&base).unwrap().unwrap().token, launch.token);
+        }
     }
     after_revoke.store(false, std::sync::atomic::Ordering::SeqCst);
     sessions.save(&management).unwrap();

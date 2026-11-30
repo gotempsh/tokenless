@@ -518,24 +518,29 @@ impl Harness {
             .revoke(&self.host, &minted.session.id)
             .await
             .map_err(|e| fail(CHECK, format!("revoking the session: {e}")))?;
-        // The report counts connections open when the wait begins. Poll the
-        // waiter before publishing the snapshot that closes this connection.
         let snapshot = self.snapshot(CHECK).await?;
-        let (cut, installed) = tokio::join!(
-            biased;
-            self.dataplane.session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
-            async { self.install_snapshot(CHECK, &snapshot) },
-        );
-        installed?;
+        // Verify the live tunnel before installation. A prompt cut can leave
+        // zero connections for session_cut to observe after publication.
+        let before = self
+            .dataplane
+            .session_cut(minted.session.id, minted.session.expires_at, Duration::ZERO)
+            .await;
         check!(
             CHECK,
-            matches!(&cut, Ok(report) if report.connections_closed >= 1),
-            "session_cut did not report the revoked session's open connection cut within {CUT_BOUND:?}: {cut:?}"
+            matches!(before, Err(DataPlaneError::NotCut { open, revocation_installed: false, .. }) if open > 0),
+            "the tunnel was not open before revocation was installed: {before:?}"
         );
+        let version = self.install_snapshot(CHECK, &snapshot)?;
+        let (cut, closed) = tokio::join!(
+            self.dataplane
+                .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
+            self.closes_within_fresh_policy(CHECK, tls, CUT_BOUND),
+        );
+        check!(CHECK, matches!(&cut, Ok(report) if report.snapshot_version.is_some_and(|v| v >= version)),
+            "session_cut did not acknowledge the installed revocation within {CUT_BOUND:?}: {cut:?}");
         check!(
             CHECK,
-            self.closes_within_fresh_policy(CHECK, tls, CUT_BOUND)
-                .await?,
+            closed?,
             "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
         );
         binding.revoke();

@@ -83,33 +83,44 @@ tokenless api request POST /sessions/revoke-self --session-token-file session.to
 
 ### Accept an invitation with an authenticator
 
-In a private terminal, create an owner-only working directory. Put the invitation
-token and your chosen username in `invite.json` as the fields `invite_token`
-and `username`. Inspect the offered access, then request enrollment.
+In a private terminal, create the working directory once. Keep its printed
+path so you can resume in the same directory after an interruption.
 
 ```sh
-umask 077
-work=$(mktemp -d) || exit 1
-"${EDITOR:-vi}" "$work/invite.json" || exit 1
-jq '{invite_token}' "$work/invite.json" |
-  tokenless api request POST /invites/inspect --anonymous --input - || exit 1
-tokenless api request POST /invites/totp --anonymous \
-  --input "$work/invite.json" > "$work/enrollment.json"
+work=$(mktemp -d) && printf 'Invitation directory: %s\n' "$work"
+```
+
+After creation succeeds, open `invite.json` inside that directory in your
+editor (for example, `vi "$work/invite.json"` or `code --wait "$work/invite.json"`).
+Save the invitation token and your chosen username as the JSON fields
+`invite_token` and `username`. Inspect the offered access:
+
+```sh
+( jq -e '{invite_token}' "${work:?Set work to your invitation directory}/invite.json" |
+    tokenless api request POST /invites/inspect --anonymous --input - )
+```
+
+If inspection fails, retry the inspection with the same file. Once you have
+checked the offered access, request enrollment:
+
+```sh
+( umask 077
+  tokenless api request POST /invites/totp --anonymous \
+    --input "${work:?Set work to your invitation directory}/invite.json" > "$work/enrollment.json" )
 ```
 
 Open `enrollment.json` locally and add its `otpauth_url` or `secret` to your
-authenticator. Write your chosen `password` and the authenticator's current
-`totp_code` as JSON strings in `proof.json`. Accept with the same username,
-invitation token and enrollment secret. The commands remove the temporary files
-after acceptance succeeds. If the code expires, enter a fresh code in
-`proof.json` and retry with the same enrollment.
+authenticator. In the same directory, use your editor to save `proof.json`
+with your chosen `password` and the current `totp_code` as JSON strings.
+Accept with the original enrollment. If the code expires, update the code
+in `proof.json` and repeat this last block. Success removes the private
+directory, including editor backups.
 
 ```sh
-"${EDITOR:-vi}" "${work:?Create the invitation directory first}/proof.json" &&
-jq -s '.[0] + .[1] + {totp_secret: .[2].secret}' \
-  "$work/invite.json" "$work/proof.json" "$work/enrollment.json" |
-  tokenless api request POST /invites/accept --anonymous --input - &&
-  rm -rf -- "${work:?}"
+( jq -s '.[0] + .[1] + {totp_secret: .[2].secret}' \
+    "${work:?Set work to your invitation directory}/invite.json" "$work/proof.json" "$work/enrollment.json" |
+    tokenless api request POST /invites/accept --anonymous --input - ) &&
+  rm -rf -- "$work" && unset work
 ```
 
 ## `serve`

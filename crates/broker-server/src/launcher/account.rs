@@ -131,12 +131,28 @@ fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, Launc
 
     let prefix = format!("tokenless-keychain-{uid}");
     let alternate_prefix = format!("{prefix}-");
+    let primary = parent.join(&prefix);
+    let ready = primary.join("private-lock-ready");
+    let primary_private = || {
+        primary
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    };
+    if primary_private() && ready.is_file() {
+        return lock_in(&primary, "keychain.lock").map(|lock| vec![lock]);
+    }
     let directories = || -> Result<Vec<PathBuf>, LauncherError> {
         let mut dirs = Vec::new();
-        for entry in parent
-            .read_dir()
-            .map_err(SessionFiles::io("listing keychain lock directories".into()))?
-        {
+        let entries = match parent.read_dir() {
+            Ok(entries) => entries,
+            // A previously established private primary is accessible in a
+            // search-only temp root even when its siblings cannot be listed.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && primary_private() => {
+                return Ok(vec![primary.clone()])
+            }
+            Err(e) => return Err(SessionFiles::io("listing keychain lock directories".into())(e)),
+        };
+        for entry in entries {
             let entry = entry.map_err(SessionFiles::io("reading a lock directory entry".into()))?;
             let name = entry.file_name();
             if name != prefix.as_str() && !name.to_string_lossy().starts_with(&alternate_prefix) {
@@ -161,7 +177,6 @@ fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, Launc
     };
     let mut dirs = directories()?;
     if dirs.is_empty() {
-        let primary = parent.join(&prefix);
         match std::fs::DirBuilder::new().mode(0o700).create(&primary) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -192,9 +207,23 @@ fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, Launc
     // Concurrent first writers can create alternatives. Once published, the
     // directories persist. A later writer sees the earlier writer's lock;
     // acquiring them in the same order also prevents a cycle.
-    dirs.iter()
+    let locks: Vec<_> = dirs
+        .iter()
         .map(|dir| lock_in(dir, "keychain.lock"))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // Publish the direct path only when no older alternative needs locking.
+    // A later initializer will see this persistent primary in its own scan.
+    if dirs.len() == 1 && dirs[0] == primary {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&ready)
+            .map_err(SessionFiles::io(
+                "marking the primary keychain lock ready".into(),
+            ))?;
+    }
+    Ok(locks)
 }
 
 #[cfg(not(unix))]
@@ -289,28 +318,44 @@ fn keychain_unavailable(e: &keyring::Error) -> bool {
 
 // If the keychain goes offline after the availability probe, continue with
 // the separately locked file store. Other errors still belong to this entry.
-fn keychain_removal(
+fn keychain_outcome<T>(
     key: &str,
-    result: Result<bool, keyring::Error>,
-) -> Result<bool, LauncherError> {
+    operation: &'static str,
+    result: Result<T, keyring::Error>,
+) -> Result<Option<T>, LauncherError> {
     match result {
-        Ok(removed) => Ok(removed),
-        Err(e) if keychain_unavailable(&e) => Ok(false),
-        Err(e) => Err(keychain("removing", key, e)),
+        Ok(value) => Ok(Some(value)),
+        Err(e) if keychain_unavailable(&e) => Ok(None),
+        Err(e) => Err(keychain(operation, key, e)),
     }
 }
 
-fn keychain_matches(
-    key: &str,
-    token: &str,
-    read: Result<Option<Zeroizing<String>>, keyring::Error>,
-) -> Result<bool, LauncherError> {
-    match read {
-        Ok(Some(json)) => Ok(decode(key, &json)?.token == token),
-        Ok(None) => Ok(false),
-        Err(e) if keychain_unavailable(&e) => Ok(false),
-        Err(e) => Err(keychain("reading", key, e)),
+fn remove_keychain_entry(key: &str, expected: Option<&str>) -> Result<Option<bool>, LauncherError> {
+    match keychain_outcome(key, "reading", Keychain::has_entry(key))? {
+        Some(true) => (),
+        absent => return Ok(absent),
     }
+    let _lock = keychain_write_lock()?;
+    if let Some(token) = expected {
+        match keychain_outcome(key, "reading", Keychain::get(key))? {
+            None => return Ok(None),
+            Some(Some(json)) if decode(key, &json)?.token == token => (),
+            _ => return Ok(Some(false)),
+        }
+    }
+    keychain_outcome(key, "removing", Keychain::remove(key))
+}
+
+fn removal_result(
+    key: &str,
+    expected: Option<&str>,
+    keychain: Option<bool>,
+    file_removed: bool,
+) -> Result<bool, LauncherError> {
+    if expected.is_some() && keychain.is_none() && !file_removed {
+        return Err(LauncherError::config(format!("keychain unavailable while removing the revoked sign-in for {key}; local cleanup could not be confirmed")));
+    }
+    Ok(keychain == Some(true) || file_removed)
 }
 
 fn keychain(operation: &'static str, server: &str, e: keyring::Error) -> LauncherError {
@@ -583,22 +628,8 @@ impl SessionStore {
         let matches = |s: &SavedSession| expected.is_none_or(|token| token == s.token);
         // Skip locks for absent entries. Re-read any present entry under the
         // same lock used to replace it before removing it.
-        let mut removed = false;
-        match Keychain::has_entry(key) {
-            Ok(true) => {
-                let _lock = keychain_write_lock()?;
-                let should_remove = match expected {
-                    None => true,
-                    Some(token) => keychain_matches(key, token, Keychain::get(key))?,
-                };
-                if should_remove {
-                    removed = keychain_removal(key, Keychain::remove(key))?;
-                }
-            }
-            Ok(false) => {}
-            Err(e) if keychain_unavailable(&e) => {}
-            Err(e) => return Err(keychain("reading", key, e)),
-        }
+        let keychain = remove_keychain_entry(key, expected);
+        let mut file_removed = false;
         if let Some(files) = &self.files {
             if files
                 .path(key)
@@ -607,11 +638,11 @@ impl SessionStore {
             {
                 let _lock = lock_in(&files.dir, "files.lock")?;
                 if expected.is_none() || files.load(key)?.is_some_and(|s| matches(&s)) {
-                    removed |= files.delete_locked(key)?;
+                    file_removed = files.delete_locked(key)?;
                 }
             }
         }
-        Ok(removed)
+        removal_result(key, expected, keychain?, file_removed)
     }
 }
 
@@ -1424,6 +1455,38 @@ impl<'p> ConsoleClient<'p> {
         .await
     }
 
+    /// Snapshot the other login before an account-wide revocation. Match the
+    /// broker's user ID even if a saved username has since changed.
+    pub async fn other_saved_session_for(
+        &self,
+        vault: &dyn SessionVault,
+        target: UserId,
+    ) -> Result<Option<SavedSession>, LauncherError> {
+        let key = if self.session.manage {
+            self.session.server.clone()
+        } else {
+            manage_key(&self.session.server)
+        };
+        let Some(session) = vault.load(&key)? else {
+            return Ok(None);
+        };
+        if session.server != self.session.server {
+            return Err(LauncherError::config(
+                "the other saved login points to a different broker",
+            ));
+        }
+        let other = Self {
+            session,
+            http: self.http.clone(),
+            prompter: self.prompter,
+        };
+        match other.me().await {
+            Ok(user) if user.id == target => Ok(Some(other.session)),
+            Ok(_) | Err(LauncherError::NotSignedIn { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The signed-in person, which also proves the saved session still works.
     pub async fn me(&self) -> Result<UserSummary, LauncherError> {
         #[derive(Deserialize)]
@@ -1797,11 +1860,16 @@ mod tests {
     fn unavailable_keychain_during_removal_allows_file_cleanup() {
         let unavailable =
             keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
-        assert!(!keychain_matches("broker", "revoked", Err(unavailable)).unwrap());
-        let unavailable =
-            keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
-        assert!(!keychain_removal("broker", Err(unavailable)).unwrap());
-        assert!(keychain_removal("broker", Err(keyring::Error::BadEncoding(vec![0xff]))).is_err());
+        let offline = keychain_outcome::<bool>("broker", "reading", Err(unavailable)).unwrap();
+        assert!(removal_result("broker", Some("revoked"), offline, false).is_err());
+        assert!(removal_result("broker", Some("revoked"), offline, true).unwrap());
+        assert!(!removal_result("broker", Some("revoked"), Some(false), false).unwrap());
+        assert!(keychain_outcome::<bool>(
+            "broker",
+            "removing",
+            Err(keyring::Error::BadEncoding(vec![0xff]))
+        )
+        .is_err());
     }
 
     #[test]
@@ -1818,6 +1886,21 @@ mod tests {
         assert!(Keychain::contains(&entry).unwrap());
         entry.delete_credential().unwrap();
         assert!(!Keychain::contains(&entry).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn established_primary_lock_needs_no_directory_listing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let acquired = keychain_lock_in(tmp.path(), uid).unwrap();
+        let inode = acquired[0].metadata().unwrap().ino();
+        drop(acquired);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let again = keychain_lock_in(tmp.path(), uid);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(again.unwrap()[0].metadata().unwrap().ino(), inode);
     }
 
     #[cfg(unix)]
@@ -2050,7 +2133,14 @@ mod tests {
         drop(lock);
         writer.join().unwrap();
         let store = SessionStore::new(Some(SessionFiles::new(dir.path())));
-        assert!(!store.forget(&old).unwrap());
+        // An offline keychain leaves its copy unconfirmed, even when the file
+        // now belongs to another login. Neither outcome removes the replacement.
+        match store.forget(&old) {
+            Ok(removed) => assert!(!removed),
+            Err(error) => assert!(error
+                .to_string()
+                .contains("keychain unavailable while removing")),
+        }
         assert_eq!(
             files.load(&old.key()).unwrap().unwrap().token,
             "replacement"

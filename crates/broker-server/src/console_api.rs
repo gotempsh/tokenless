@@ -86,6 +86,23 @@ fn decode_id<T: std::str::FromStr>(segment: &str) -> Option<T> {
         .ok()
 }
 
+fn sign_in_guidance(method: &str, route: &str) -> Option<&'static str> {
+    let mut parts = route.strip_prefix('/')?.split('/');
+    if method.eq_ignore_ascii_case("get")
+        && parts.next() == Some("auth")
+        && parts.next() == Some("oidc")
+    {
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("callback"), None, None) | (Some(_), Some("start"), None) => {
+                return Some("use tokenless login --sso <provider-slug> for browser sign-in")
+            }
+            _ => {}
+        }
+    }
+    (method.eq_ignore_ascii_case("post") && route == "/auth/login")
+        .then_some("use tokenless login or tokenless login --manage")
+}
+
 pub async fn run(command: Command) -> Result<ExitCode, CliError> {
     let io = |source| CliError::Io {
         context: "writing management API output".into(),
@@ -103,12 +120,8 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let mut out = std::io::stdout().lock();
         for (path, methods) in broker_server::api::MANAGEMENT_ROUTES {
             for method in *methods {
-                if *path == "/auth/login" && method.eq_ignore_ascii_case("post") {
-                    writeln!(
-                        out,
-                        "POST /auth/login (use tokenless login or tokenless login --manage)"
-                    )
-                    .map_err(io)?;
+                if let Some(hint) = sign_in_guidance(method, path) {
+                    writeln!(out, "{} {path} ({hint})", method.to_ascii_uppercase()).map_err(io)?;
                 } else {
                     writeln!(out, "{} {path}", method.to_ascii_uppercase()).map_err(io)?;
                 }
@@ -120,11 +133,8 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
     let method = Method::from_bytes(method.as_bytes())
         .map_err(|_| LauncherError::config("invalid HTTP method"))?;
     let route = path.split('?').next().unwrap_or_default();
-    if method == Method::POST && route == "/auth/login" {
-        return Err(LauncherError::config(
-            "use tokenless login or tokenless login --manage to create and save a sign-in",
-        )
-        .into());
+    if let Some(hint) = sign_in_guidance(method.as_str(), route) {
+        return Err(LauncherError::config(hint).into());
     }
     let server = management_base(&server)?;
     if session_token_file.is_some() {
@@ -151,13 +161,17 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         // Identify the requesting session before revoking it. A successful
         // revoke on an older broker carries no session metadata.
         let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
+        let mut other_revoked = Ok(None);
         let revokes_current = match (method.as_str(), parts.as_slice()) {
             ("POST", ["auth", "sign-ins", id, "revoke"]) => match decode_id(id) {
                 Some(id) => client.is_current_sign_in(id).await?,
                 None => false,
             },
             ("POST", ["users", id, "sign-ins", "revoke"]) => match decode_id(id) {
-                Some(id) => client.me().await?.id == id,
+                Some(id) => {
+                    other_revoked = client.other_saved_session_for(&store, id).await;
+                    client.me().await?.id == id
+                }
                 None => false,
             },
             _ => false,
@@ -179,12 +193,20 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         .and_then(|pair| pair.split_once('='))
                         == Some((tokenless_auth::cookie::SESSION_COOKIE, ""))
                 });
-            if clears_session || revokes_current {
-                if let Err(error) = store.forget(client.session()) {
+            let forget = |session| {
+                if let Err(error) = store.forget(session) {
                     eprintln!(
                         "The broker revoked the sign-in. Local session cleanup failed: {error}"
                     );
                 }
+            };
+            if clears_session || revokes_current {
+                forget(client.session());
+            }
+            match &other_revoked {
+                Ok(Some(session)) => forget(session),
+                Ok(None) => {}
+                Err(error) => eprintln!("Revocation succeeded. Could not verify the other saved sign-in for cleanup: {error}"),
             }
         }
         response

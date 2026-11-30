@@ -41,7 +41,7 @@ test('the invite example preserves retry files until acceptance succeeds', () =>
   const files = ['invite.json', 'proof.json', 'enrollment.json', 'proof.json~'];
   try {
     for (const file of files) writeFileSync(join(work, file), '{}');
-    const script = 'unset EDITOR\nvi() { return 0; }\njq() { echo "{}"; }\ntokenless() { cat >/dev/null; return "$status"; }\n' + block[1];
+    const script = 'jq() { echo "{}"; }\ntokenless() { cat >/dev/null; return "$status"; }\n' + block[1];
     const accept = (status: number) => Bun.spawnSync(['sh', '-c', script], {
       env: { ...process.env, work, status: String(status) },
     }).exitCode;
@@ -54,15 +54,25 @@ test('the invite example preserves retry files until acceptance succeeds', () =>
   }
 });
 
-test('invitation setup stops before editing if its directory cannot be created', () => {
+test('invitation setup and inspection can fail without closing the shell or losing the token', () => {
   const guide = readFileSync(join(content, 'cli.mdx'), 'utf8');
-  const setup = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
-    .find(([, script]) => script.includes('work=$(mktemp -d)'));
-  if (!setup) throw new Error('Missing invitation setup example');
-  const script = 'mktemp() { return 1; }\neditor() { exit 42; }\nEDITOR=editor\n' + setup[1];
-  expect(Bun.spawnSync(['sh', '-c', script]).exitCode).toBe(1);
-  const noEditor = 'unset EDITOR\nmktemp() { echo unused; }\nvi() { echo "editing $1"; return 1; }\ntokenless() { exit 42; }\n' + setup[1];
-  const stopped = Bun.spawnSync(['sh', '-c', noEditor]);
-  expect(stopped.exitCode).toBe(1);
-  expect(stopped.stdout.toString().trim()).toBe('editing unused/invite.json');
+  const blocks = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm), match => match[1]);
+  const setup = blocks.find(script => script.includes('work=$(mktemp -d)'));
+  const inspect = blocks.find(script => script.includes('POST /invites/inspect'));
+  if (!setup || !inspect) throw new Error('Missing invitation setup or inspection');
+  const failed = Bun.spawnSync(['sh', '-c', 'mktemp() { return 1; }\n' + setup + 'echo "still here"']);
+  expect(failed.stdout.toString().trim()).toBe('still here');
+
+  const work = mkdtempSync(join(tmpdir(), 'invite-'));
+  try {
+    const file = join(work, 'invite.json');
+    writeFileSync(file, '{"invite_token":"fixture"}');
+    const shell = 'jq() { cat "$3"; }\ntokenless() { cat >/dev/null; return 1; }\n' + inspect + 'echo "$? $work"';
+    const result = Bun.spawnSync(['sh', '-c', shell], { env: { ...process.env, work, EDITOR: 'code --wait' } });
+    expect(result.stdout.toString().trim()).toBe(`1 ${work}`);
+    expect(readFileSync(file, 'utf8')).toBe('{"invite_token":"fixture"}');
+    expect(readdirSync(work)).toEqual(['invite.json']);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });
