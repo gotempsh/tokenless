@@ -608,6 +608,50 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         .collect();
     assert_eq!(hosts, ["api.example.com", "uploads.example.com:8443"]);
 
+    // A multi-field service needs only one private handoff. Stand in for
+    // the person editing it; the CLI transcript must contain neither value.
+    let basic_path = cli.home.path().join("basic-handoff");
+    let basic = cli.spawn(&[
+        "service",
+        "add",
+        "generic-basic",
+        "--name",
+        "build",
+        "--vault",
+        "custom",
+        "--bundle",
+        "build-read",
+        "--read-only",
+        "--host",
+        "build.example.com",
+        "--secret-file",
+        basic_path.to_str().unwrap(),
+        "--wait",
+        "10s",
+        "--json",
+    ]);
+    appears(&basic_path).await;
+    let form = std::fs::read_to_string(&basic_path).unwrap();
+    assert!(
+        form.contains("build.example.com")
+            && form.contains("username=")
+            && form.contains("password=")
+    );
+    let filled = form
+        .replace("username=\n", "username=fixture-basic-user\n")
+        .replace("password=\n", "password=fixture-basic-password\n");
+    std::fs::write(&basic_path, filled).unwrap();
+    let result = finish(basic).await;
+    assert!(result.status.success());
+    assert!(!basic_path.exists());
+    for stream in [&result.stdout, &result.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("fixture-basic-user") && !text.contains("fixture-basic-password"));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["service"], "build");
+    assert_eq!(report["bundle"], "build-read");
+
     // --secret-file: the command creates the file, the person fills it in.
     const KEY: &str = "sk-binaryHandoffTestKey0123456789abcdef";
     let child = cli.spawn(&[

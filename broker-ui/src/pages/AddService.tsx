@@ -44,7 +44,7 @@ import {
   type AddServiceProgress,
   type CredentialBody,
 } from "../addService";
-import { latestTemplates } from "../catalog";
+import { latestTemplates, targetHosts } from "../catalog";
 import { useAction, useLoad } from "../hooks";
 import { backCrumbs, useBreadcrumbs } from "../breadcrumbs";
 import { cn } from "../lib/utils";
@@ -58,6 +58,7 @@ import {
   Mono,
   Panel,
   SelectField,
+  lines,
   Tags,
   type Choice,
 } from "../components/common";
@@ -264,6 +265,8 @@ function ServicePage({
 }) {
   // Variables and new vaults are the instance's; services are the vault's.
   const isAdmin = isInstanceAdmin(user);
+  const [hostOverride, setHostOverride] = useState("");
+  const hosts = [...new Set(lines(hostOverride))];
   const [where, setWhere] = useState<Where>(() => initialWhere(ctx));
   const [result, setResult] = useState<AddServiceProgress | null>(null);
   const progress = useRef<AddServiceProgress>({});
@@ -381,6 +384,9 @@ function ServicePage({
               <Skeleton className="h-40 w-full" />
             ) : (
               <ServiceForm
+                hosts={hosts}
+                hostOverride={hostOverride}
+                onHostOverrideChange={setHostOverride}
                 template={template}
                 variables={variables.data ?? []}
                 isAdmin={canAddHere}
@@ -476,6 +482,7 @@ function ServicePage({
         </div>
         <aside className="lg:sticky lg:top-20 lg:self-start">
           <Summary
+            hosts={targetHosts(template, hosts)}
             template={template}
             vaultName={vaultName}
             newVault={where.vaultId === NEW_VAULT}
@@ -615,12 +622,14 @@ function SummaryRow({ label, children }: { label: string; children: ReactNode })
 }
 
 function Summary({
+  hosts,
   template,
   vaultName,
   newVault,
   access,
   bundles,
 }: {
+  hosts: string[];
   template: ServiceTemplate;
   vaultName: string | undefined;
   newVault: boolean;
@@ -650,7 +659,7 @@ function Summary({
         <SummaryRow label="Rule">
           {access === "read_only" ? `${READ_ONLY_METHODS.join(" and ")} only` : "Full access"}
           <div className="mt-1">
-            {template.hosts.length ? <Tags values={template.hosts} /> : <span className="text-muted-foreground">the host you enter</span>}
+            {hosts.length ? <Tags values={hosts} /> : <span className="text-muted-foreground">choose destination hosts</span>}
           </div>
         </SummaryRow>
         <SummaryRow label={bundles.length > 1 ? "Access bundles" : "Access bundle"}>

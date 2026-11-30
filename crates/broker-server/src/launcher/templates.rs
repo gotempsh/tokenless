@@ -7,7 +7,7 @@
 //! `service add` wants.
 
 use serde::Serialize;
-use tokenless_core::template::{ServiceKind, ServiceTemplate};
+use tokenless_core::template::{HostOverride, ServiceKind, ServiceTemplate};
 
 /// One template as `service templates --json` prints it.
 #[derive(Debug, Serialize)]
@@ -20,6 +20,7 @@ pub struct TemplateRow {
     /// The variable tools read this service's key from, if there is a usual one.
     pub variable: Option<String>,
     pub hosts: Vec<String>,
+    pub host_override: HostOverride,
     pub fields: Vec<FieldRow>,
 }
 
@@ -42,6 +43,7 @@ impl From<&ServiceTemplate> for TemplateRow {
             },
             variable: t.suggested_variable.clone(),
             hosts: t.hosts.iter().map(|h| h.to_string()).collect(),
+            host_override: t.host_override.clone(),
             fields: t
                 .credential_fields
                 .iter()
@@ -239,6 +241,12 @@ mod tests {
         assert_eq!(row.hosts, ["api.openai.com"]);
         assert_eq!(row.fields.len(), 1);
         assert_eq!(row.fields[0].name, "api_key");
+        assert!(!row.host_override.allowed);
+        for (id, required) in [("generic-bearer", true), ("gitlab", false)] {
+            let row = TemplateRow::from(search(&all, Some(id))[0]);
+            assert!(row.host_override.allowed);
+            assert_eq!(row.host_override.required, required);
+        }
         let text = table(&[openai]);
         assert!(text.starts_with("ID "), "{text}");
         assert!(
