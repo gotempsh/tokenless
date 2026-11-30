@@ -76,9 +76,16 @@ try {
   const errorId = await input.getAttribute("aria-describedby");
   assert(errorId);
   assert.equal(await page.locator(`#${errorId}`).textContent(), "Enter a host without a path, query or fragment.");
+  const summary = page.locator("aside").filter({ hasText: "What will be created" });
+  await input.evaluate(element => {
+    const hosts = Array.from({ length: 10000 }, (_, i) => `service-${i}.example.com`).join("\n");
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(element, hosts);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await summary.getByText("and 9992 more destinations").waitFor();
+  assert.equal(await summary.getByText(/^service-\d+\.example\.com$/).count(), 8);
   await input.fill("api.example.com, uploads.example.com:8443\napi.example.com");
   await advanced.click();
-  const summary = page.locator("aside").filter({ hasText: "What will be created" });
   assert(await summary.getByText("api.example.com", { exact: true }).isVisible());
   assert(await summary.getByText("uploads.example.com:8443").isVisible());
   assert.equal(await summary.getByText("default.example.com").count(), 0);

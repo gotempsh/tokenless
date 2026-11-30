@@ -637,6 +637,7 @@ function Summary({
   /** The bundles it will join; a new one may not be named yet. */
   bundles: { name: string; isNew: boolean }[];
 }) {
+  const previewLimit = 8;
   const named = bundles.filter((b) => b.name !== "");
   const pending = <span className="text-muted-foreground">not chosen yet</span>;
   return (
@@ -659,7 +660,10 @@ function Summary({
         <SummaryRow label="Rule">
           {access === "read_only" ? `${READ_ONLY_METHODS.join(" and ")} only` : "Full access"}
           <div className="mt-1">
-            {hosts.length ? <Tags values={hosts} /> : <span className="text-muted-foreground">choose destination hosts</span>}
+            {hosts.length ? <Tags values={hosts.slice(0, previewLimit)} /> : <span className="text-muted-foreground">choose destination hosts</span>}
+            {hosts.length > previewLimit && (
+              <span className="text-muted-foreground"> and {hosts.length - previewLimit} more destinations</span>
+            )}
           </div>
         </SummaryRow>
         <SummaryRow label={bundles.length > 1 ? "Access bundles" : "Access bundle"}>

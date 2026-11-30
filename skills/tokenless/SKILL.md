@@ -35,9 +35,15 @@ service in the same vault already works.
    bundle. Inspect `tokenless vault list --json`, then
    `tokenless service list --vault <vault> --json` and
    `tokenless bundle list --vault <vault> --json`.
-   For each existing service, check its destination and access metadata against
-   the request. Reuse a match without collecting a secret. If the name matches
-   but its scope differs, report the difference before changing access. If the management
+   For an existing service, the lists identify its credential and bundle.
+   To verify access on CLIs with `api request`, read the bundle with
+   `tokenless api request GET /bundles/<bundle-id>`, then read its rules
+   with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled
+   rule for that credential ID: their combined hosts, paths and methods must
+   match the request. One read-only rule can coexist with a broader grant.
+   On older CLIs, inspect the bundle and its rules in the console or report
+   the scope as unverified. Reuse an existing credential without collecting
+   its secret. Report any scope mismatch before changing access. If the management
    login is missing or stale, have the user run `tokenless login --manage`
    privately. A permission denial needs the appropriate vault role; signing
    in again does not grant it.
