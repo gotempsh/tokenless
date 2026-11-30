@@ -70,7 +70,8 @@ The broker checks the same permissions, vault membership and fresh
 authentication as it does for the console. A management sign-in grants only
 the actions your account already has. For public endpoints, such as
 `GET /auth/sign-in-options`, use `--anonymous`. For a single sign-on login
-use `tokenless login --sso PROVIDER --manage`.
+use `tokenless login --sso PROVIDER --manage`. For password sign-in, use
+`tokenless login` or `tokenless login --manage` to save the session.
 
 For a proxy session's own operations, pass its token in a protected file.
 These commands operate on the session identified by the token.
@@ -89,9 +90,9 @@ and `username`. Inspect the offered access, then request enrollment.
 ```sh
 umask 077
 work=$(mktemp -d) || exit 1
-"$EDITOR" "$work/invite.json"
+"${EDITOR:-vi}" "$work/invite.json" || exit 1
 jq '{invite_token}' "$work/invite.json" |
-  tokenless api request POST /invites/inspect --anonymous --input -
+  tokenless api request POST /invites/inspect --anonymous --input - || exit 1
 tokenless api request POST /invites/totp --anonymous \
   --input "$work/invite.json" > "$work/enrollment.json"
 ```
@@ -104,7 +105,7 @@ after acceptance succeeds. If the code expires, enter a fresh code in
 `proof.json` and retry with the same enrollment.
 
 ```sh
-"$EDITOR" "${work:?Create the invitation directory first}/proof.json" &&
+"${EDITOR:-vi}" "${work:?Create the invitation directory first}/proof.json" &&
 jq -s '.[0] + .[1] + {totp_secret: .[2].secret}' \
   "$work/invite.json" "$work/proof.json" "$work/enrollment.json" |
   tokenless api request POST /invites/accept --anonymous --input - &&

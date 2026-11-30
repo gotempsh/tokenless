@@ -52,6 +52,7 @@ use tokenless_core::git::GitScope;
 use tokenless_core::ids::{NodeId, RuleId, VaultId};
 use tokenless_core::protocol::AuditBatch;
 use tokenless_core::seal::{encode_public_key, SealPublicKey, SealSecretKey};
+use tokenless_core::snapshot::SignedSnapshot;
 use tokenless_dataplane::audit::AuditShipper;
 use tokenless_dataplane::capabilities::CAPABILITIES;
 use tokenless_dataplane::state::NodeKeys;
@@ -350,14 +351,25 @@ impl Harness {
     /// Builds the node's snapshot from the control services and installs
     /// it, as the embedder does after each mint and revocation.
     async fn install(&self, check: &'static str) -> Result<u64, ConformanceFailure> {
-        let snapshot = self
-            .control
+        let snapshot = self.snapshot(check).await?;
+        self.install_snapshot(check, &snapshot)
+    }
+
+    async fn snapshot(&self, check: &'static str) -> Result<SignedSnapshot, ConformanceFailure> {
+        self.control
             .nodes
             .build_snapshot(&self.node)
             .await
-            .map_err(|e| fail(check, format!("building the snapshot: {e}")))?;
+            .map_err(|e| fail(check, format!("building the snapshot: {e}")))
+    }
+
+    fn install_snapshot(
+        &self,
+        check: &'static str,
+        snapshot: &SignedSnapshot,
+    ) -> Result<u64, ConformanceFailure> {
         self.installer
-            .install(&snapshot)
+            .install(snapshot)
             .map_err(|e| fail(check, format!("installing the snapshot: {e}")))
     }
 
@@ -508,10 +520,11 @@ impl Harness {
             .map_err(|e| fail(CHECK, format!("revoking the session: {e}")))?;
         // The report counts connections open when the wait begins. Poll the
         // waiter before publishing the snapshot that closes this connection.
+        let snapshot = self.snapshot(CHECK).await?;
         let (cut, installed) = tokio::join!(
             biased;
             self.dataplane.session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
-            self.install(CHECK),
+            async { self.install_snapshot(CHECK, &snapshot) },
         );
         installed?;
         check!(

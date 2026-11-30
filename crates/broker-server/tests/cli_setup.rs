@@ -1038,6 +1038,24 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
     assert!(!invalid_route.status.success());
     assert!(String::from_utf8_lossy(&invalid_route.stderr).contains("for GET /sessions/self"));
     let catalogue = std::str::from_utf8(&routes.stdout).unwrap();
+    assert!(catalogue.contains("POST /auth/login (use tokenless login"));
+    // Fail before contacting the broker or collecting credentials.
+    let raw_login = std::process::Command::new(env!("CARGO_BIN_EXE_tokenless"))
+        .args([
+            "api",
+            "request",
+            "POST",
+            "/auth/login?source=cli",
+            "--anonymous",
+            "--input",
+            "unused.json",
+            "--server",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!raw_login.status.success());
+    assert!(String::from_utf8_lossy(&raw_login.stderr).contains("use tokenless login"));
     for operation in [
         "GET /vaults",
         "PATCH /rules/{rule_id}",
@@ -1220,7 +1238,12 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
         .find(|s| s["current"] == true)
         .unwrap();
     let id = current["id"].as_str().unwrap();
-    request(&admin, &["POST", &format!("/auth/sign-ins/{id}/revoke")]).await;
+    let encoded = format!("%{:02X}{}", id.as_bytes()[0], &id[1..]);
+    request(
+        &admin,
+        &["POST", &format!("/auth/sign-ins/{encoded}/revoke")],
+    )
+    .await;
     assert!(sessions.load(&account::manage_key(&url)).unwrap().is_none());
     let who: Value = serde_json::from_slice(&request(&admin, &["GET", "/auth/me"]).await).unwrap();
     assert_eq!(who["scope"], "launch");
@@ -1272,11 +1295,20 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
     let now = chrono::Utc::now();
     let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let after = revoked.clone();
+    let after_revoke = revoked.clone();
     let app = Router::new()
-        .route("/api/v1/auth/sign-ins", get(move || async move {
-            axum::Json(serde_json::json!({"items": [{"id": id, "client":"cli", "device":"test",
-                "created_at": now, "last_used_at": now, "expires_at": now, "scope":"full", "current":true}],
-                "total":1,"page":1,"page_size":100}))
+        .route("/api/v1/auth/sign-ins", get(move |uri: axum::http::Uri| async move {
+            if uri.query() != Some("page=1&page_size=100") {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let current = serde_json::json!({"id": id, "client":"cli", "device":"test",
+                "created_at": now, "last_used_at": now, "expires_at": now, "scope":"full", "current":true});
+            let mut others = current.clone();
+            others["id"] = serde_json::json!(uuid::Uuid::new_v4());
+            others["current"] = false.into();
+            let mut rows = vec![others; 100];
+            rows[0] = current;
+            Ok(axum::Json(serde_json::json!({"items":rows,"total":101,"page":1,"page_size":100})))
         }))
         .route("/api/v1/auth/sign-ins/{id}/revoke", post(|| async { StatusCode::NO_CONTENT }))
         .route("/api/v1/users/{id}/sign-ins/revoke", post(move || {
@@ -1332,5 +1364,27 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
         assert!(sessions.load(&management.key()).unwrap().is_none());
         assert_eq!(sessions.load(&base).unwrap().unwrap().token, launch.token);
     }
+    after_revoke.store(false, std::sync::atomic::Ordering::SeqCst);
+    sessions.save(&management).unwrap();
+    let lock = cli
+        .home
+        .path()
+        .join(".config/tokenless/sessions/files.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let output = finish(cli.spawn(&[
+        "api",
+        "request",
+        "POST",
+        &format!("/users/{id}/sign-ins/revoke"),
+    ]))
+    .await;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["revoked"],
+        1
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Local session cleanup failed"));
+    std::fs::remove_dir(&lock).unwrap();
     server.abort();
 }

@@ -67,7 +67,8 @@ fn input_json(path: PathBuf) -> Result<Bytes, CliError> {
             error.valid_up_to()
         ))
     })?;
-    serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+    // Validate the wire document without allocating owned strings for its secrets.
+    serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).map_err(|e| {
         LauncherError::config(format!(
             "could not read JSON input at line {}, column {}",
             e.line(),
@@ -75,6 +76,14 @@ fn input_json(path: PathBuf) -> Result<Bytes, CliError> {
         ))
     })?;
     Ok(Bytes::from_owner(bytes))
+}
+
+fn decode_id<T: std::str::FromStr>(segment: &str) -> Option<T> {
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 pub async fn run(command: Command) -> Result<ExitCode, CliError> {
@@ -94,7 +103,15 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let mut out = std::io::stdout().lock();
         for (path, methods) in broker_server::api::MANAGEMENT_ROUTES {
             for method in *methods {
-                writeln!(out, "{} {path}", method.to_ascii_uppercase()).map_err(io)?;
+                if *path == "/auth/login" && method.eq_ignore_ascii_case("post") {
+                    writeln!(
+                        out,
+                        "POST /auth/login (use tokenless login or tokenless login --manage)"
+                    )
+                    .map_err(io)?;
+                } else {
+                    writeln!(out, "{} {path}", method.to_ascii_uppercase()).map_err(io)?;
+                }
             }
         }
         return Ok(ExitCode::SUCCESS);
@@ -102,6 +119,13 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
 
     let method = Method::from_bytes(method.as_bytes())
         .map_err(|_| LauncherError::config("invalid HTTP method"))?;
+    let route = path.split('?').next().unwrap_or_default();
+    if method == Method::POST && route == "/auth/login" {
+        return Err(LauncherError::config(
+            "use tokenless login or tokenless login --manage to create and save a sign-in",
+        )
+        .into());
+    }
     let server = management_base(&server)?;
     if session_token_file.is_some() {
         validate_session_route(&method, &path)?;
@@ -126,25 +150,16 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         let client = ConsoleClient::open(&store, &server, &TerminalPrompter)?;
         // Identify the requesting session before revoking it. A successful
         // revoke on an older broker carries no session metadata.
-        let route = path.split('?').next().unwrap_or_default();
         let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
         let revokes_current = match (method.as_str(), parts.as_slice()) {
-            ("POST", ["auth", "sign-ins", id, "revoke"]) if id.parse::<uuid::Uuid>().is_ok() => {
-                let current = client
-                    .sign_ins()
-                    .await?
-                    .into_iter()
-                    .find(|row| row.current)
-                    .ok_or_else(|| {
-                        LauncherError::config(
-                            "could not identify the current sign-in before revocation",
-                        )
-                    })?;
-                Some(current.id) == id.parse().ok()
-            }
-            ("POST", ["users", id, "sign-ins", "revoke"]) if id.parse::<uuid::Uuid>().is_ok() => {
-                Some(client.me().await?.id) == id.parse().ok()
-            }
+            ("POST", ["auth", "sign-ins", id, "revoke"]) => match decode_id(id) {
+                Some(id) => client.is_current_sign_in(id).await?,
+                None => false,
+            },
+            ("POST", ["users", id, "sign-ins", "revoke"]) => match decode_id(id) {
+                Some(id) => client.me().await?.id == id,
+                None => false,
+            },
             _ => false,
         };
         let response = client
@@ -165,7 +180,11 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         == Some((tokenless_auth::cookie::SESSION_COOKIE, ""))
                 });
             if clears_session || revokes_current {
-                store.forget(client.session())?;
+                if let Err(error) = store.forget(client.session()) {
+                    eprintln!(
+                        "The broker revoked the sign-in. Local session cleanup failed: {error}"
+                    );
+                }
             }
         }
         response
