@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use tokenless_control::model::{Page, PageRequest};
@@ -62,15 +61,11 @@ pub async fn revoke_own(
     State(s): St,
     authed: Authed,
     Path(sign_in_id): Path<String>,
-) -> ApiResult<Response> {
+) -> ApiResult<StatusCode> {
     let auth = session(&authed)?;
     let id: SignInId = parse("sign-in", &sign_in_id)?;
     s.control.auth.revoke_sign_in(auth, &id).await?;
-    if id == auth.sign_in_id {
-        super::handlers::signed_out_response(StatusCode::NO_CONTENT)
-    } else {
-        Ok(StatusCode::NO_CONTENT.into_response())
-    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /auth/sign-ins/revoke-others`: ends every sign-in of the caller
@@ -101,21 +96,12 @@ pub async fn revoke_user(
     State(s): St,
     authed: Authed,
     Path(user_id): Path<String>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<SignInsRevoked>> {
     let id: UserId = parse("user", &user_id)?;
-    let body = Json(
+    Ok(Json(
         s.control
             .auth
             .revoke_user_sign_ins(&authed.caller, &id)
             .await?,
-    );
-    if authed
-        .session
-        .as_ref()
-        .is_some_and(|session| session.user.id == id)
-    {
-        super::handlers::signed_out_response(body)
-    } else {
-        Ok(body.into_response())
-    }
+    ))
 }

@@ -88,7 +88,7 @@ and `username`. Inspect the offered access, then request enrollment.
 
 ```sh
 umask 077
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 1
 "$EDITOR" "$work/invite.json"
 jq '{invite_token}' "$work/invite.json" |
   tokenless api request POST /invites/inspect --anonymous --input -
@@ -104,12 +104,11 @@ after acceptance succeeds. If the code expires, enter a fresh code in
 `proof.json` and retry with the same enrollment.
 
 ```sh
-"$EDITOR" "$work/proof.json"
+"$EDITOR" "${work:?Create the invitation directory first}/proof.json" &&
 jq -s '.[0] + .[1] + {totp_secret: .[2].secret}' \
   "$work/invite.json" "$work/proof.json" "$work/enrollment.json" |
   tokenless api request POST /invites/accept --anonymous --input - &&
-  rm -f "$work/invite.json" "$work/proof.json" "$work/enrollment.json" &&
-  rmdir "$work"
+  rm -rf -- "${work:?}"
 ```
 
 ## `serve`

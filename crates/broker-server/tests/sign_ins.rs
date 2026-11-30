@@ -113,6 +113,50 @@ async fn sign_ins_are_listed_and_ended_one_at_a_time_or_all_at_once() {
     let (ok, _, err) = tokenless(home.path(), &url, &["sign-ins", "revoke", &short]);
     assert!(!ok && err.contains("tokenless logout"), "{err}");
 
+    // A self-revocation reply delivered after a newer login cannot overwrite
+    // that login's browser cookie. Verify the actual HTTP response headers.
+    let SignIn::Done(old) = account::sign_in(
+        &url,
+        &admin.username,
+        &admin.password,
+        None,
+        account::SignInFor::Manage,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected an admin session")
+    };
+    let old_cookie = format!("{}={}", tokenless_auth::cookie::SESSION_COOKIE, old.token);
+    let http = reqwest::Client::new();
+    let own: Value = http
+        .get(format!("{url}/api/v1/auth/sign-ins"))
+        .header("cookie", &old_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_id = own["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["current"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let reply = http
+        .post(format!("{url}/api/v1/auth/sign-ins/{old_id}/revoke"))
+        .header("cookie", &old_cookie)
+        .header(tokenless_auth::csrf::CSRF_HEADER, old.csrf_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 204);
+    assert!(!reply.headers().contains_key(reqwest::header::SET_COOKIE));
+    assert!(!signed_in(&url, &old_cookie).await);
+    assert!(signed_in(&url, &laptop).await);
+
     // Ending the laptop's signs it out, and only it.
     let short: String = browser["id"].as_str().unwrap().chars().take(8).collect();
     let (ok, _, err) = tokenless(home.path(), &url, &["sign-ins", "revoke", &short]);

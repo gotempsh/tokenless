@@ -122,31 +122,69 @@ fn keychain_write_lock() -> Result<std::fs::File, LauncherError> {
     // A keyring can work without a passwd home (for example, a Linux service account).
     // Use the fixed system temporary directory so TMPDIR cannot split the lock namespace.
     let uid = nix::unistd::Uid::effective().as_raw();
-    let dir = Path::new("/tmp").join(format!("tokenless-keychain-{uid}"));
-    private_keychain_lock(&dir, uid)
+    keychain_lock_in(Path::new("/tmp"), uid)
 }
 
 #[cfg(unix)]
-fn private_keychain_lock(dir: &Path, uid: u32) -> Result<std::fs::File, LauncherError> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+fn keychain_lock_in(parent: &Path, uid: u32) -> Result<std::fs::File, LauncherError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(SessionFiles::io(format!("creating {}", dir.display()))(e)),
+    let prefix = format!("tokenless-keychain-{uid}");
+    let primary = parent.join(&prefix);
+    let private = |path: &Path| -> Result<bool, LauncherError> {
+        match path.symlink_metadata() {
+            Ok(m) => Ok(m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(SessionFiles::io(format!("checking {}", path.display()))(e)),
+        }
+    };
+    if private(&primary)? {
+        return lock_in(&primary, "keychain.lock");
     }
-    // In the sticky system temporary directory only the owner can replace this
-    // entry. Reject links, foreign owners and directories accessible to other users.
-    let meta = dir
-        .symlink_metadata()
-        .map_err(SessionFiles::io(format!("checking {}", dir.display())))?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err(LauncherError::config(format!(
-            "expected a private session lock directory owned by the current user at {}",
-            dir.display()
-        )));
+
+    // Serialize directory selection only. Keep an existing private alternative
+    // even if a foreign entry later disappears, so overlapping writers agree.
+    let allocate = std::fs::File::open(parent)
+        .map_err(SessionFiles::io(format!("opening {}", parent.display())))?;
+    allocate.lock().map_err(SessionFiles::io(
+        "selecting a keychain lock directory".into(),
+    ))?;
+    let mut selected = None;
+    let alternate_prefix = format!("{prefix}-");
+    for entry in parent
+        .read_dir()
+        .map_err(SessionFiles::io("listing keychain lock directories".into()))?
+    {
+        let entry = entry.map_err(SessionFiles::io("reading a lock directory entry".into()))?;
+        let name = entry.file_name();
+        if (name == prefix.as_str() || name.to_string_lossy().starts_with(&alternate_prefix))
+            && private(&entry.path())?
+        {
+            selected = Some(entry.path());
+            break;
+        }
     }
-    lock_in(dir, "keychain.lock")
+    let dir = match selected {
+        Some(dir) => dir,
+        None => match std::fs::DirBuilder::new().mode(0o700).create(&primary) {
+            Ok(()) => primary,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => tempfile::Builder::new()
+                .prefix(&alternate_prefix)
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(parent)
+                .map_err(SessionFiles::io(
+                    "creating a private keychain lock directory".into(),
+                ))?
+                .keep(),
+            Err(e) => {
+                return Err(SessionFiles::io(format!("creating {}", primary.display()))(
+                    e,
+                ))
+            }
+        },
+    };
+    drop(allocate);
+    lock_in(&dir, "keychain.lock")
 }
 
 #[cfg(not(unix))]
@@ -249,6 +287,19 @@ fn keychain_removal(
         Ok(removed) => Ok(removed),
         Err(e) if keychain_unavailable(&e) => Ok(false),
         Err(e) => Err(keychain("removing", key, e)),
+    }
+}
+
+fn keychain_matches(
+    key: &str,
+    token: &str,
+    read: Result<Option<Zeroizing<String>>, keyring::Error>,
+) -> Result<bool, LauncherError> {
+    match read {
+        Ok(Some(json)) => Ok(decode(key, &json)?.token == token),
+        Ok(None) => Ok(false),
+        Err(e) if keychain_unavailable(&e) => Ok(false),
+        Err(e) => Err(keychain("reading", key, e)),
     }
 }
 
@@ -526,7 +577,11 @@ impl SessionStore {
         match Keychain::has_entry(key) {
             Ok(true) => {
                 let _lock = keychain_write_lock()?;
-                if expected.is_none() || Keychain.load(key)?.is_some_and(|s| matches(&s)) {
+                let should_remove = match expected {
+                    None => true,
+                    Some(token) => keychain_matches(key, token, Keychain::get(key))?,
+                };
+                if should_remove {
                     removed = keychain_removal(key, Keychain::remove(key))?;
                 }
             }
@@ -1706,6 +1761,9 @@ mod tests {
     fn unavailable_keychain_during_removal_allows_file_cleanup() {
         let unavailable =
             keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
+        assert!(!keychain_matches("broker", "revoked", Err(unavailable)).unwrap());
+        let unavailable =
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
         assert!(!keychain_removal("broker", Err(unavailable)).unwrap());
         assert!(keychain_removal("broker", Err(keyring::Error::BadEncoding(vec![0xff]))).is_err());
     }
@@ -1730,19 +1788,20 @@ mod tests {
     #[test]
     fn private_keychain_directory_coordinates_writers_and_refuses_links() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("private");
         let uid = nix::unistd::Uid::effective().as_raw();
-        let lock = private_keychain_lock(&dir, uid).unwrap();
-        let other = std::fs::File::open(dir.join("keychain.lock")).unwrap();
-        assert!(matches!(
-            other.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        let occupied = tmp.path().join(format!("tokenless-keychain-{uid}"));
+        std::os::unix::fs::symlink(tmp.path(), &occupied).unwrap();
+        let lock = keychain_lock_in(tmp.path(), uid).unwrap();
+        std::fs::remove_file(occupied).unwrap();
+        let parent = tmp.path().to_owned();
+        let other = std::thread::spawn(move || keychain_lock_in(&parent, uid).unwrap());
+        let first = std::os::unix::fs::MetadataExt::ino(&lock.metadata().unwrap());
         drop(lock);
-        other.try_lock().unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(private_keychain_lock(&link, uid).is_err());
+        assert_eq!(
+            first,
+            std::os::unix::fs::MetadataExt::ino(&other.join().unwrap().metadata().unwrap())
+        );
+        assert!(!tmp.path().join("keychain.lock").exists());
     }
 
     #[test]

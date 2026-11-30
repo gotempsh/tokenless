@@ -124,18 +124,29 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
     } else {
         let store = SessionStore::system();
         let client = ConsoleClient::open(&store, &server, &TerminalPrompter)?;
-        // Older brokers end a sign-in by ID without sending a clearing cookie.
+        // Identify the requesting session before revoking it. A successful
+        // revoke on an older broker carries no session metadata.
         let route = path.split('?').next().unwrap_or_default();
-        let revoke_id = route
-            .strip_prefix("/auth/sign-ins/")
-            .and_then(|p| p.strip_suffix("/revoke"))
-            .or_else(|| {
-                route
-                    .strip_prefix("/users/")
-                    .and_then(|p| p.strip_suffix("/sign-ins/revoke"))
-            });
-        let revokes_sign_in =
-            method == Method::POST && revoke_id.is_some_and(|id| id.parse::<uuid::Uuid>().is_ok());
+        let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
+        let revokes_current = match (method.as_str(), parts.as_slice()) {
+            ("POST", ["auth", "sign-ins", id, "revoke"]) if id.parse::<uuid::Uuid>().is_ok() => {
+                let current = client
+                    .sign_ins()
+                    .await?
+                    .into_iter()
+                    .find(|row| row.current)
+                    .ok_or_else(|| {
+                        LauncherError::config(
+                            "could not identify the current sign-in before revocation",
+                        )
+                    })?;
+                Some(current.id) == id.parse().ok()
+            }
+            ("POST", ["users", id, "sign-ins", "revoke"]) if id.parse::<uuid::Uuid>().is_ok() => {
+                Some(client.me().await?.id) == id.parse().ok()
+            }
+            _ => false,
+        };
         let response = client
             .request(method, &path, body, "calling the management API")
             .await;
@@ -153,10 +164,7 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         .and_then(|pair| pair.split_once('='))
                         == Some((tokenless_auth::cookie::SESSION_COOKIE, ""))
                 });
-            if clears_session
-                || (revokes_sign_in
-                    && matches!(client.me().await, Err(LauncherError::NotSignedIn { .. })))
-            {
+            if clears_session || revokes_current {
                 store.forget(client.session())?;
             }
         }

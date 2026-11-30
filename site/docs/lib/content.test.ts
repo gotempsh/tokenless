@@ -38,7 +38,7 @@ test('the invite example preserves retry files until acceptance succeeds', () =>
   if (!block) throw new Error('Missing invitation acceptance example');
 
   const work = mkdtempSync(join(tmpdir(), 'invite-'));
-  const files = ['invite.json', 'proof.json', 'enrollment.json'];
+  const files = ['invite.json', 'proof.json', 'enrollment.json', 'proof.json~'];
   try {
     for (const file of files) writeFileSync(join(work, file), '{}');
     const script = 'jq() { echo "{}"; }\ntokenless() { cat >/dev/null; return "$status"; }\n' + block[1];
@@ -52,4 +52,13 @@ test('the invite example preserves retry files until acceptance succeeds', () =>
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test('invitation setup stops before editing if its directory cannot be created', () => {
+  const guide = readFileSync(join(content, 'cli.mdx'), 'utf8');
+  const setup = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
+    .find(([, script]) => script.includes('work=$(mktemp -d)'));
+  if (!setup) throw new Error('Missing invitation setup example');
+  const script = 'mktemp() { return 1; }\neditor() { exit 42; }\nEDITOR=editor\n' + setup[1];
+  expect(Bun.spawnSync(['sh', '-c', script]).exitCode).toBe(1);
 });

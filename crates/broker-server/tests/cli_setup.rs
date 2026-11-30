@@ -1268,19 +1268,34 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
         routing::{get, post},
         Router,
     };
+    let id = uuid::Uuid::new_v4();
+    let now = chrono::Utc::now();
+    let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let after = revoked.clone();
     let app = Router::new()
-        .route(
-            "/api/v1/auth/sign-ins/{id}/revoke",
-            post(|| async { StatusCode::NO_CONTENT }),
-        )
-        .route(
-            "/api/v1/users/{id}/sign-ins/revoke",
-            post(|| async { axum::Json(serde_json::json!({"revoked": 1})) }),
-        )
-        .route(
-            "/api/v1/auth/me",
-            get(|| async { StatusCode::UNAUTHORIZED }),
-        );
+        .route("/api/v1/auth/sign-ins", get(move || async move {
+            axum::Json(serde_json::json!({"items": [{"id": id, "client":"cli", "device":"test",
+                "created_at": now, "last_used_at": now, "expires_at": now, "scope":"full", "current":true}],
+                "total":1,"page":1,"page_size":100}))
+        }))
+        .route("/api/v1/auth/sign-ins/{id}/revoke", post(|| async { StatusCode::NO_CONTENT }))
+        .route("/api/v1/users/{id}/sign-ins/revoke", post(move || {
+            let after = after.clone();
+            async move {
+                after.store(true, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({"revoked": 1}))
+            }
+        }))
+        .route("/api/v1/auth/me", get(move || {
+            let revoked = revoked.clone();
+            async move {
+                if revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(axum::Json(serde_json::json!({"user":{"id":id,"username":"operator","role":"admin",
+                    "created_at":now,"disabled_at":null,"totp_enrolled":false}})))
+            }
+        }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -1303,7 +1318,6 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
         ..management.clone()
     };
     sessions.save(&launch).unwrap();
-    let id = uuid::Uuid::new_v4();
     for route in [
         format!("/auth/sign-ins/{id}/revoke"),
         format!("/users/{id}/sign-ins/revoke?from=cli"),
