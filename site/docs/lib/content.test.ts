@@ -118,7 +118,12 @@ test('resuming invitation enrollment preserves the scanned seed even when offlin
     expect(enroll().exitCode).toBe(1);
     expect(readdirSync(work).sort()).toEqual(['contacted', 'invite.json']);
     rmSync(join(work, 'contacted'));
-    const seed = JSON.stringify({secret: 'ABCDEF', otpauth_url: 'otpauth://totp/user?secret=ABCDEF'});
+    const enrollment = (secret: string) => JSON.stringify({secret, otpauth_url: `otpauth://totp/user?secret=${secret}`});
+    const short = enrollment('ABCDEF');
+    writeFileSync(join(work, 'enrollment.json'), short);
+    expect(enroll().exitCode).toBe(1);
+    expect(readFileSync(join(work, 'enrollment.json'), 'utf8')).toBe(short);
+    const seed = enrollment('A'.repeat(32));
     writeFileSync(join(work, 'enrollment.json'), seed);
     expect(enroll().exitCode).toBe(0);
     expect(readdirSync(work).sort()).toEqual(['enrollment.json', 'invite.json']);
@@ -128,6 +133,10 @@ test('resuming invitation enrollment preserves the scanned seed even when offlin
       'tokenless() { cat >/dev/null; echo "$reply"; }\n' + block[1]], {env: {...process.env, work, reply}});
     expect(attempt('{"secret":"","otpauth_url":""}').exitCode).toBe(1);
     expect(readdirSync(work)).toEqual(['invite.json']);
+    expect(attempt(short).exitCode).toBe(1);
+    expect(attempt(enrollment('A'.repeat(27))).exitCode).toBe(1);
+    expect(attempt(enrollment('A'.repeat(26))).exitCode).toBe(0);
+    rmSync(join(work, 'enrollment.json'));
     expect(attempt(seed).exitCode).toBe(0);
     const rename = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
       .find(([, script]) => script.includes("New username:"));

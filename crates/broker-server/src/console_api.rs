@@ -103,6 +103,62 @@ fn sign_in_guidance(method: &str, route: &str) -> Option<&'static str> {
         .then_some("use tokenless login or tokenless login --manage")
 }
 
+enum CleanupReply {
+    Empty,
+    Revoked,
+    User,
+    Disabled(tokenless_core::ids::UserId),
+}
+
+impl CleanupReply {
+    // These mutation receipts are a count or one user summary. A gateway
+    // can return 200 with an unrelated body without reaching the broker.
+    async fn receive(
+        self,
+        mut reply: reqwest::Response,
+    ) -> Result<(Vec<u8>, Option<String>), LauncherError> {
+        let invalid = || {
+            LauncherError::config("unexpected broker mutation response; saved sign-ins were preserved, verify the operation before retrying")
+        };
+        if matches!(self, Self::Empty) {
+            return if reply.status() == reqwest::StatusCode::NO_CONTENT {
+                Ok((Vec::new(), None))
+            } else {
+                Err(invalid())
+            };
+        }
+        if reply.status() != reqwest::StatusCode::OK {
+            return Err(invalid());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|_| invalid())? {
+            if body.len() + chunk.len() > 64 * 1024 {
+                return Err(invalid());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let mut username = None;
+        match self {
+            Self::Revoked => {
+                serde_json::from_slice::<tokenless_control::service::auth::SignInsRevoked>(&body)
+                    .map_err(|_| invalid())?;
+            }
+            Self::User | Self::Disabled(_) => {
+                let user: tokenless_control::service::auth::UserSummary =
+                    serde_json::from_slice(&body).map_err(|_| invalid())?;
+                if let Self::Disabled(id) = self {
+                    if user.id != id || user.disabled_at.is_none() {
+                        return Err(invalid());
+                    }
+                    username = Some(user.username);
+                }
+            }
+            Self::Empty => unreachable!(),
+        }
+        Ok((body, username))
+    }
+}
+
 pub async fn run(command: Command) -> Result<ExitCode, CliError> {
     let io = |source| CliError::Io {
         context: "writing management API output".into(),
@@ -172,6 +228,23 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         .ok()
                 })
                 .is_some_and(|update| update.disabled == Some(true));
+        let receipt = match (method.as_str(), parts.as_slice()) {
+            ("POST", ["auth", "password" | "logout"] | ["auth", "sign-ins", _, "revoke"]) => {
+                Some(CleanupReply::Empty)
+            }
+            (
+                "POST",
+                ["auth", "sign-ins", "revoke-others"] | ["users", _, "sign-ins", "revoke"],
+            ) => Some(CleanupReply::Revoked),
+            ("POST", ["auth", "authenticator"] | ["auth", "authenticator", "remove"]) => {
+                Some(CleanupReply::User)
+            }
+            ("PATCH", ["users", raw]) if disables_user => {
+                decode_id(raw).map(CleanupReply::Disabled)
+            }
+            _ => None,
+        };
+        let mut other_target = None;
         let mut affected_username = None;
         let mut revokes_current = Ok(false);
         let other_revoked: Result<_, LauncherError> = async {
@@ -197,17 +270,18 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         return Ok(None);
                     };
                     revokes_current = client.me().await.map(|user| user.id == id);
-                    affected_username = Some(if matches!(revokes_current, Ok(true)) {
-                        client.session().username.clone()
-                    } else {
-                        client.username_by_id(id).await?
-                    });
-                    return Ok(client
-                        .other_saved_client(&store)?
-                        .filter(|other| {
-                            Some(&other.session().username) == affected_username.as_ref()
-                        })
-                        .map(|other| other.session().clone()));
+                    let other = client.other_saved_client(&store)?;
+                    if matches!(revokes_current, Ok(true)) {
+                        affected_username = Some(client.session().username.clone());
+                        return Ok(other
+                            .filter(|other| other.session().username == client.session().username)
+                            .map(|other| other.session().clone()));
+                    }
+                    if other
+                        .is_some_and(|other| other.session().username != client.session().username)
+                    {
+                        other_target = Some(id);
+                    }
                 }
                 (
                     "POST",
@@ -220,11 +294,6 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         if other.session().username == client.session().username {
                             return Ok(Some(other.session().clone()));
                         }
-                    }
-                }
-                ("PATCH", ["users", raw]) if disables_user => {
-                    if let Some(id) = decode_id(raw) {
-                        affected_username = Some(client.username_by_id(id).await?);
                     }
                 }
                 _ => (),
@@ -250,7 +319,25 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         == Some((tokenless_auth::cookie::SESSION_COOKIE, ""))
                 });
             // Deliver the committed result before any local or network cleanup.
-            let written = write_response(Ok(reply), has_input).await;
+            let Some(receipt) = receipt else {
+                return write_response(Ok(reply), has_input).await;
+            };
+            let (body, disabled_username) = receipt.receive(reply).await?;
+            let written = {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&body)
+                    .and_then(|()| out.flush())
+                    .map(|()| ExitCode::SUCCESS)
+                    .map_err(io)
+            };
+            if let Some(username) = disabled_username {
+                affected_username = Some(username);
+            } else if let Some(id) = other_target {
+                match client.username_by_id(id).await {
+                    Ok(username) => affected_username = Some(username),
+                    Err(error) => eprintln!("Broker operation succeeded. Could not verify the affected account for cleanup: {error}"),
+                }
+            }
             let forget = |session| {
                 if let Err(error) = store.forget(session) {
                     eprintln!(

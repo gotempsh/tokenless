@@ -1566,19 +1566,36 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
     let seen = probes.clone();
     let printed = std::sync::Arc::new(tokio::sync::Notify::new());
     let wait_for_stdout = printed.clone();
+    let received_html = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let maintenance = received_html.clone();
+    let directory_reads = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let reads = directory_reads.clone();
+    let target = uuid::Uuid::new_v4();
     let app = Router::new()
+        .route("/api/v1/users", get(move || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { StatusCode::SERVICE_UNAVAILABLE }
+        }))
         .route(
             "/api/v1/auth/sign-ins/revoke-others",
             post(move || {
-                account::SessionFiles::new(dir.clone())
-                    .save(&replacement)
-                    .unwrap();
-                async { axum::Json(serde_json::json!({"revoked":1})) }
+                use axum::response::IntoResponse;
+                let html = maintenance.load(std::sync::atomic::Ordering::SeqCst);
+                if !html {
+                    account::SessionFiles::new(dir.clone()).save(&replacement).unwrap();
+                }
+                async move {
+                    if html { axum::response::Html("<p>Maintenance</p>").into_response() }
+                    else { axum::Json(serde_json::json!({"revoked":1})).into_response() }
+                }
             }),
         )
         .route(
             "/api/v1/users/{id}",
-            axum::routing::patch(|| async { axum::Json(serde_json::json!({ "role": "member" })) }),
+            axum::routing::patch(move || async move {
+                axum::Json(serde_json::json!({"id":target,"username":"target","role":"member",
+                    "created_at":chrono::Utc::now(), "disabled_at":chrono::Utc::now(),"totp_enrolled":false}))
+            }),
         )
         .route(
             "/api/v1/auth/me",
@@ -1612,6 +1629,42 @@ async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() 
     .await;
     assert!(update.status.success());
     assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::write(&input, r#"{"disabled":true}"#).unwrap();
+    let disabled = finish(cli.spawn(&[
+        "api",
+        "request",
+        "PATCH",
+        &format!("/users/{target}"),
+        "--input",
+        input.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(directory_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let same_user = account::SavedSession {
+        username: original.username.clone(),
+        ..unrelated.clone()
+    };
+    sessions.save(&same_user).unwrap();
+    let rejected =
+        finish(cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"])).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("saved sign-ins were preserved"));
+    assert_eq!(
+        sessions.load(&server).unwrap().unwrap().token,
+        same_user.token
+    );
+    assert_eq!(
+        sessions.load(&original.key()).unwrap().unwrap().token,
+        original.token
+    );
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    sessions.save(&unrelated).unwrap();
+    received_html.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut child = cli.spawn(&["api", "request", "POST", "/auth/sign-ins/revoke-others"]);
     let mut stdout = child.stdout.take().unwrap();
     tokio::task::spawn_blocking(move || {

@@ -29,19 +29,18 @@ fn search(ring: KeyRing, description: &str) -> keyring::Result<Option<Key>> {
 struct Slot {
     native: KeyutilsCredential,
     user: KeyRing,
-    description: String,
 }
 
 #[derive(Clone, Copy)]
 struct StoredKey {
     secret: Key,
-    legacy_index: Option<Key>,
+    companion: Option<Key>,
 }
 
 impl StoredKey {
     fn remove(self) -> keyring::Result<bool> {
         let removed = invalidate(self.secret)?;
-        if let Some(index) = self.legacy_index {
+        if let Some(index) = self.companion {
             invalidate(index)?;
         }
         Ok(removed)
@@ -50,7 +49,7 @@ impl StoredKey {
     fn direct(secret: Key) -> Self {
         Self {
             secret,
-            legacy_index: None,
+            companion: None,
         }
     }
 }
@@ -64,12 +63,7 @@ impl Slot {
         // Some PAM configurations give the caller a separate session ring.
         // Possess @u on this thread while accessing the shared slot.
         thread.link_keyring(user).map_err(decode_error)?;
-        let description = format!("tokenless-session:{}", native.description);
-        Ok(Self {
-            native,
-            user,
-            description,
-        })
+        Ok(Self { native, user })
     }
 
     fn find(&self, description: &str) -> keyring::Result<Option<Key>> {
@@ -97,10 +91,74 @@ impl Slot {
         Ok(())
     }
 
-    fn lookup(&self) -> keyring::Result<Option<StoredKey>> {
-        if let Some(current) = search(self.user, &self.description)? {
-            return Ok(Some(StoredKey::direct(current)));
+    // A serial-specific marker lives only in the persistent ring. If an older
+    // CLI replaces and then deletes the native key, the marker distinguishes
+    // that deletion from expiration/recreation of the entire persistent ring.
+    fn marker(key: Key) -> String {
+        format!("tokenless-published:{}", key.get_id().as_raw_id())
+    }
+
+    fn native_key(&self) -> keyring::Result<Option<StoredKey>> {
+        let Some(persistent) = self.native.persistent else {
+            return Ok(self.find(&self.native.description)?.map(StoredKey::direct));
+        };
+        if let Some(key) = search(persistent, &self.native.description)? {
+            self.user.link_key(key).map_err(decode_error)?;
+            return Ok(Some(StoredKey {
+                secret: key,
+                companion: search(persistent, &Self::marker(key))?,
+            }));
         }
+        let mut backup = search(self.user, &self.native.description)?;
+        if backup.is_none() {
+            backup = search(self.native.session, &self.native.description)?;
+        }
+        let Some(key) = backup else { return Ok(None) };
+        if let Some(marker) = search(persistent, &Self::marker(key))? {
+            // The first lookup may have preceded a concurrent publication.
+            // Re-read the primary after observing the backup and its marker.
+            if let Some(active) = search(persistent, &self.native.description)? {
+                return Ok(Some(StoredKey {
+                    secret: active,
+                    companion: search(persistent, &Self::marker(active))?,
+                }));
+            }
+            StoredKey {
+                secret: key,
+                companion: Some(marker),
+            }
+            .remove()?;
+            return Ok(None);
+        }
+        // A session link may have survived a persistent-ring expiry.
+        self.pin(key)?;
+        Ok(Some(StoredKey::direct(key)))
+    }
+
+    fn lookup(&self) -> keyring::Result<Option<StoredKey>> {
+        let native = self.native_key()?;
+        let prefixed = search(
+            self.user,
+            &format!("tokenless-session:{}", self.native.description),
+        )?
+        .map(StoredKey::direct);
+        let indexed = self.indexed_key()?;
+        if let Some(active) = native {
+            for displaced in [prefixed, indexed].into_iter().flatten() {
+                displaced.remove()?;
+            }
+            return Ok(Some(active));
+        }
+        if prefixed.is_some() {
+            if let Some(displaced) = indexed {
+                displaced.remove()?;
+            }
+            return Ok(prefixed);
+        }
+        Ok(indexed)
+    }
+
+    fn indexed_key(&self) -> keyring::Result<Option<StoredKey>> {
         // Read credentials written by earlier versions. An empty historical
         // index must never hide a subsequent native-keyring login.
         let old_description = format!("tokenless-index:{}", self.native.description);
@@ -113,7 +171,7 @@ impl Slot {
                     if let Some(key) = self.find(&format!("tokenless-login:{generation}"))? {
                         return Ok(Some(StoredKey {
                             secret: key,
-                            legacy_index: Some(index),
+                            companion: Some(index),
                         }));
                     }
                 }
@@ -122,7 +180,7 @@ impl Slot {
             }
             invalidate(index)?;
         }
-        Ok(self.find(&self.native.description)?.map(StoredKey::direct))
+        Ok(None)
     }
 
     fn publish(
@@ -131,11 +189,12 @@ impl Slot {
         expires_at: DateTime<Utc>,
         previous: Option<StoredKey>,
     ) -> keyring::Result<()> {
-        let ttl = expires_at
+        let seconds = expires_at
             .signed_duration_since(Utc::now())
             .num_seconds()
             .saturating_add(1)
             .max(1);
+        let ttl = usize::try_from(seconds).unwrap_or(usize::MAX);
         // add_key updates an existing user key in place. Stage in a fresh
         // thread keyring so an observed serial always denotes just one login.
         std::thread::scope(|scope| {
@@ -145,11 +204,38 @@ impl Slot {
                         .map_err(decode_error)?;
                     staging.link_keyring(self.user).map_err(decode_error)?;
                     let key = staging
-                        .add_key(&self.description, json.as_bytes())
+                        .add_key(&self.native.description, json.as_bytes())
                         .map_err(decode_error)?;
-                    key.set_timeout(usize::try_from(ttl).unwrap_or(usize::MAX))
-                        .map_err(decode_error)?;
-                    self.user.link_key(key).map_err(decode_error)
+                    key.set_timeout(ttl).map_err(decode_error)?;
+                    let primary = self.native.persistent.unwrap_or(self.user);
+                    if self.native.persistent.is_some() {
+                        let marker = staging
+                            .add_key(&Self::marker(key), b"1")
+                            .map_err(decode_error)?;
+                        marker.set_timeout(ttl).map_err(decode_error)?;
+                        primary.link_key(marker).map_err(decode_error)?;
+                    }
+                    primary.link_key(key).map_err(decode_error)?;
+                    // Keep a live Linux login usable across persistent-ring
+                    // expiry. All new writers mirror the authoritative link,
+                    // even when their publications overlap.
+                    if primary != self.user {
+                        for _ in 0..3 {
+                            let Some(active) = search(primary, &self.native.description)? else {
+                                break;
+                            };
+                            self.user.link_key(active).map_err(decode_error)?;
+                            if search(primary, &self.native.description)? == Some(active) {
+                                break;
+                            }
+                        }
+                    } else if self.native.session != self.user {
+                        self.native
+                            .session
+                            .link_keyring(self.user)
+                            .map_err(decode_error)?;
+                    }
+                    Ok::<(), keyring::Error>(())
                 })
                 .map_err(|e| keyring::Error::PlatformFailure(Box::new(e)))?
                 .join()
@@ -289,7 +375,9 @@ mod tests {
         let old_index = format!("tokenless-index:{}", slot.native.description);
         Keychain::set(&name, "saved", expiry()).unwrap();
         assert!(Keychain::remove(&name).unwrap());
-        assert!(search(slot.user, &slot.description).unwrap().is_none());
+        assert!(search(slot.user, &slot.native.description)
+            .unwrap()
+            .is_none());
         assert!(search(slot.user, &old_index).unwrap().is_none());
 
         // A previous CLI build could leave its pointer to a missing key.
@@ -299,6 +387,83 @@ mod tests {
         slot.native.set_password("later").unwrap();
         assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "later");
         assert!(search(slot.user, &old_index).unwrap().is_none());
+        assert!(Keychain::remove(&name).unwrap());
+    }
+
+    #[test]
+    fn stock_and_current_clis_follow_the_latest_login_without_a_logout() {
+        use keyring::credential::CredentialApi;
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
+        }
+        let slot = Slot::open(&name).unwrap();
+        Keychain::set(&name, "first", expiry()).unwrap();
+        assert_eq!(slot.native.get_password().unwrap(), "first");
+        slot.native.set_password("second").unwrap();
+        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "second");
+        Keychain::set(&name, "third", expiry()).unwrap();
+        assert_eq!(slot.native.get_password().unwrap(), "third");
+        assert!(Keychain::remove(&name).unwrap());
+        assert!(matches!(
+            slot.native.get_password(),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(Keychain::get(&name).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_old_cli_can_replace_then_delete_a_login_without_reviving_the_uid_copy() {
+        use keyring::credential::CredentialApi;
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
+        }
+        if slot(&name).unwrap().persistent.is_none() {
+            return;
+        }
+        Keychain::set(&name, "first", expiry()).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    keyutils_raw::keyctl_join_session_keyring(None).unwrap();
+                    let native = slot(&name).unwrap();
+                    native.set_password("second").unwrap();
+                    native.delete_credential().unwrap();
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(Keychain::get(&name).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_os_session_recovers_from_the_persistent_ring_alone() {
+        let name = format!("test-{}", uuid::Uuid::new_v4());
+        if let Err(e) = Keychain::has_entry(&name) {
+            assert!(super::super::keychain_unavailable(&e), "{e}");
+            return;
+        }
+        let slot = Slot::open(&name).unwrap();
+        let Some(persistent) = slot.native.persistent else {
+            return;
+        };
+        Keychain::set(&name, "saved", expiry()).unwrap();
+        let key = search(persistent, &slot.native.description)
+            .unwrap()
+            .unwrap();
+        slot.user.unlink_key(key).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    keyutils_raw::keyctl_join_session_keyring(None).unwrap();
+                    assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "saved");
+                })
+                .join()
+                .unwrap()
+        });
         assert!(Keychain::remove(&name).unwrap());
     }
 
@@ -348,11 +513,16 @@ mod tests {
             remove_keychain_entry(&name, Some("fixture")).unwrap(),
             Some(true)
         );
-        assert!(search(slot.user, &slot.description).unwrap().is_none());
+        assert!(search(slot.user, &slot.native.description)
+            .unwrap()
+            .is_none());
         assert!(search(slot.user, &old_index).unwrap().is_none());
         Keychain::set(&name, &json, Utc::now()).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while search(slot.user, &slot.description).unwrap().is_some() {
+        while search(slot.user, &slot.native.description)
+            .unwrap()
+            .is_some()
+        {
             assert!(
                 std::time::Instant::now() < until,
                 "expired slot still present"
