@@ -43,14 +43,22 @@ service in the same vault already works.
    A null expiry means no configured deadline.
    To verify access on CLIs with `api request`, read the bundle with
    `tokenless api request GET /bundles/<bundle-id>`, then read its rules
-   with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled
-   rule for that credential ID. Compare the access those rules grant together
-   with the request, keeping each rule’s restrictions together. Check
-   `allow.hosts`, `paths` and `methods`. For MCP, check `allow.mcp_tools`:
-   omission permits every tool and an empty list permits no tool calls.
-   For Git, check `allow.git.repositories` and `allow.git.push`: an omitted
-   `git` scope adds no repository or push restriction. A second enabled
-   rule can still permit tools, repositories or operations the first excludes.
+   with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled rule
+   in the bundle, including other credentials. For each requested host, port,
+   method and path, identify the matching rules and the credential the proxy
+   would send. For Git, include the request query, repository and operation:
+   a matching Git-scoped rule ranks above ordinary prefixes. Among ordinary
+   paths an exact match wins, followed by the longest matching prefix.
+   If top matches send different credentials, the proxy returns 403. If the
+   winner belongs to another service or metadata cannot resolve a tie,
+   report the requested service’s access as unverified. Never read secrets
+   to settle a tie.
+   For MCP, check only the selected rule’s `allow.mcp_tools`: omission permits
+   every tool and an empty list permits no tool calls. For example, an exact
+   POST /mcp rule with an empty list refuses a call even when POST /* permits
+   every tool. There is no fallback after a tool refusal. For Git, verify
+   `allow.git.repositories` and `allow.git.push`; an omitted `git` scope adds
+   no Git restriction. Check broader access on other matching requests too.
    On older CLIs, inspect the bundle and its rules in the console or report
    the scope as unverified. Reuse an existing credential without collecting
    its secret. Report any scope mismatch before changing access. If the
@@ -88,8 +96,8 @@ service in the same vault already works.
    environment variables and logs. Use a fresh, explicit private path outside
    the project for unrelated handoffs using the same template. If custom hosts are required
    and the installed CLI lacks `--host`, report the version gap.
-4. Wait for that process to finish. Check the reported service and bundle. Verify the returned
-   rule’s scope as in step 1 (GET and HEAD for HTTP read-only access).
+4. Wait for that process to finish. Check the reported service and bundle. Verify effective
+   access against the saved bundle’s rules as in step 1 (GET and HEAD for HTTP read-only access).
    After the last add, read back the selected bundle and confirm that all
    requested services and their intended rules are present together.
    If an older CLI omits the rule, verify it in the vault’s Rules view or report

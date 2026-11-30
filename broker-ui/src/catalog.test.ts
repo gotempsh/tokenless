@@ -131,3 +131,10 @@ test("HTTPS authority padding is ignored without dropping invalid paths or inter
     "https:// api.example.com/team", "https://api. example.com/",
   ])).toEqual(["api.example.com", "api.example.com:8443", "https:// api.example.com/team", "https://api. example.com/"]);
 });
+
+test("NEXT LINE padding preserves URL restrictions for form validation", () => {
+  expect(distinctDestinations([
+    "\u0085https://api.example.com/team\u0085", "\u0085https://api.example.com?team",
+    "api.example.com", "https://\u0085api.example.com\u0085/",
+  ])).toEqual(["https://api.example.com/team", "https://api.example.com?team", "api.example.com"]);
+});

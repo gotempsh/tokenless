@@ -1065,7 +1065,10 @@ mod tests {
             "At or after that timestamp, report the credential as expired",
             "GET /bundles/<bundle-id>",
             "GET /rules/<rule-id>",
-            "Inspect every enabled rule for that credential ID",
+            "Inspect every enabled rule in the bundle, including other credentials",
+            "If top matches send different credentials, the proxy returns 403",
+            "check only the selected rule’s `allow.mcp_tools`",
+            "There is no fallback after a tool refusal",
             "report the scope as unverified",
         ] {
             assert!(instructions.contains(requirement), "missing: {requirement}");

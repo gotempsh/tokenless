@@ -61,11 +61,17 @@ export function injectionSummary(t: ServiceTemplate): string {
   }
 }
 
+// Rust str::trim uses Unicode White_Space, including NEXT LINE (U+0085).
+function trimDestination(value: string): string {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 /** Match the broker's host spelling while leaving invalid input available for validation. */
 export function distinctDestinations(entries: string[]): string[] {
-  return [...new Set(entries.map(entry => {
+  return [...new Set(entries.map(raw => {
+    const entry = trimDestination(raw);
     const isUrl = entry.startsWith("https://");
-    const authority = isUrl ? entry.slice(8).replace(/\/$/, "").trim() : entry;
+    const authority = isUrl ? trimDestination(entry.slice(8).replace(/\/$/, "")) : entry;
     const match = /^(\[[0-9A-Fa-f:.]+\]|(?:\*\.)?[A-Za-z0-9.-]+)(?::(\+?\d+))?$/.exec(authority);
     if (!match?.[1] || (isUrl && authority.includes("*"))) return entry;
     const port = match[2] === undefined ? 443 : Number(match[2]);

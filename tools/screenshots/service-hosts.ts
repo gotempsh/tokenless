@@ -70,8 +70,11 @@ try {
   assert(await page.getByText("Enter at least one destination host.").isVisible());
   assert(await save.isDisabled());
   await advanced.click();
-  await input.fill("https://api.example.com/only-here");
-  assert(await save.isDisabled());
+  for (const suffix of ["/only-here", "?team", "#team"]) {
+    await input.fill("\u0085https://api.example.com" + suffix);
+    assert(await save.isDisabled());
+    assert.equal(await input.getAttribute("aria-invalid"), "true");
+  }
   await input.blur();
   await input.focus();
   assert.equal(await input.getAttribute("aria-invalid"), "true");
