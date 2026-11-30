@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { StoredTemplate, TemplateCategory } from "./api";
-import { activeShelf, catalogShelves, injectionSummary, shelfItems } from "./catalog";
+import { activeShelf, catalogShelves, distinctDestinations, injectionSummary, shelfItems } from "./catalog";
 
 function tpl(
   id: string,
@@ -104,4 +104,15 @@ describe("injectionSummary", () => {
     t.injection = { method: "basic_token", username: "x-access-token", password_field: "token" };
     expect(injectionSummary(t)).toBe("Authorization: Basic x-access-token:<token>");
   });
+});
+
+test("host equivalents share a destination while invalid paths survive for validation", () => {
+  expect(distinctDestinations([
+    "API.example.com:443", "https://api.example.com/", "api.example.com",
+    "https://api.example.com:8443", "https://api.example.com/team", "api.example.com/",
+    "https://*.example.com", "*.example.com", "[FE80::1]:443", "[fe80::1]",
+  ])).toEqual([
+    "api.example.com", "api.example.com:8443", "https://api.example.com/team", "api.example.com/",
+    "https://*.example.com", "*.example.com", "[fe80::1]",
+  ]);
 });

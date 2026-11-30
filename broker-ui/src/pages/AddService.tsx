@@ -44,7 +44,7 @@ import {
   type AddServiceProgress,
   type CredentialBody,
 } from "../addService";
-import { latestTemplates, targetHosts } from "../catalog";
+import { distinctDestinations, latestTemplates, targetHosts } from "../catalog";
 import { useAction, useLoad } from "../hooks";
 import { backCrumbs, useBreadcrumbs } from "../breadcrumbs";
 import { cn } from "../lib/utils";
@@ -68,6 +68,7 @@ import { NextSteps, TestResult } from "../components/ServiceTest";
 import { TemplateCatalog } from "../components/TemplateCatalog";
 import { Button } from "../components/ui/button-components";
 import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
 import { PageContainer, PageHeader } from "../components/ui/page-header";
 import { Skeleton } from "../components/ui/skeleton";
 
@@ -270,7 +271,7 @@ function ServicePage({
   const [result, setResult] = useState<AddServiceProgress | null>(null);
   const [progress, setProgress] = useState<AddServiceProgress>({});
   const savedHosts = progress.credential?.host_override;
-  const hosts = savedHosts ?? [...new Set(lines(hostOverride))];
+  const hosts = useMemo(() => distinctDestinations(savedHosts ?? lines(hostOverride)), [savedHosts, hostOverride]);
   const variables = useVariableKeys(isAdmin);
   const vaults = useLoad(() => get<Page<Vault>>("/vaults?page_size=100"), []);
   const chosenVault = where.vaultId && where.vaultId !== NEW_VAULT ? where.vaultId : "";
@@ -638,6 +639,7 @@ function Summary({
   bundles: { name: string; isNew: boolean }[];
 }) {
   const previewLimit = 8;
+  const [showAllHosts, setShowAllHosts] = useState(false);
   const named = bundles.filter((b) => b.name !== "");
   const pending = <span className="text-muted-foreground">not chosen yet</span>;
   return (
@@ -662,7 +664,16 @@ function Summary({
           <div className="mt-1">
             {hosts.length ? <Tags values={hosts.slice(0, previewLimit)} /> : <span className="text-muted-foreground">choose destination hosts</span>}
             {hosts.length > previewLimit && (
-              <span className="text-muted-foreground"> and {hosts.length - previewLimit} more destinations</span>
+              <div className="mt-2 space-y-1">
+                <button type="button" className="text-sm underline" aria-expanded={showAllHosts}
+                  onClick={() => setShowAllHosts(!showAllHosts)}>
+                  {showAllHosts ? "Hide" : "View"} all {hosts.length} destinations
+                </button>
+                {showAllHosts && (
+                  <Textarea aria-label="All destination hosts" readOnly rows={6}
+                    className="max-h-48 overflow-y-auto font-mono" value={hosts.join("\n")} />
+                )}
+              </div>
             )}
           </div>
         </SummaryRow>

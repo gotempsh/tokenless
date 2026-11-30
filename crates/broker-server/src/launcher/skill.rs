@@ -1058,6 +1058,19 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_checks_bundle_rules_before_reusing_a_service() {
+        let instructions = SKILL_MD.split_whitespace().collect::<Vec<_>>().join(" ");
+        for requirement in [
+            "GET /bundles/<bundle-id>",
+            "GET /rules/<rule-id>",
+            "Inspect every enabled rule for that credential ID",
+            "report the scope as unverified",
+        ] {
+            assert!(instructions.contains(requirement), "missing: {requirement}");
+        }
+    }
+
+    #[test]
     fn the_skill_moves_keys_into_a_vault_without_seeing_them() {
         // Outside the broker the skill is what suggests tokenless when a key
         // comes up, so its description must say when, and the section must

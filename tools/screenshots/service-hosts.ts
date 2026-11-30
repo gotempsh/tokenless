@@ -20,6 +20,7 @@ try {
   const bundle = { id: "b", name: "Readers", rule_ids: [] };
   let credentialPosts = 0;
   let rulePosts = 0;
+  let bundlePatches = 0;
   let releaseRule!: () => void;
   const pendingRule = new Promise<void>(resolve => { releaseRule = resolve; });
   await page.route(origin + "/**", async route => {
@@ -50,6 +51,7 @@ try {
       if (route.request().method() === "PATCH") {
         const { rule_ids } = route.request().postDataJSON();
         assert.deepEqual(rule_ids, ["r"]);
+        if (++bundlePatches === 1) return route.fulfill({ status: 503, body: "fixture bundle failure" });
         return route.fulfill({ json: { ...bundle, rule_ids } });
       }
       return route.fulfill({ json: bundle });
@@ -82,9 +84,17 @@ try {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(element, hosts);
     element.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await summary.getByText("and 9992 more destinations").waitFor();
+  const showAll = summary.getByRole("button", { name: "View all 10000 destinations" });
+  const allHosts = summary.getByRole("textbox", { name: "All destination hosts" });
+  await showAll.waitFor();
+  assert.equal(await allHosts.count(), 0);
+  await showAll.click();
+  assert.equal(await allHosts.inputValue(), await input.inputValue());
+  assert(await allHosts.evaluate(element => (element as HTMLTextAreaElement).readOnly));
+  await summary.getByRole("button", { name: "Hide all 10000 destinations" }).click();
+  assert.equal(await allHosts.count(), 0);
   assert.equal(await summary.getByText(/^service-\d+\.example\.com$/).count(), 8);
-  await input.fill("api.example.com, uploads.example.com:8443\napi.example.com");
+  await input.fill("api.example.com, uploads.example.com:8443\nAPI.EXAMPLE.COM:443, https://api.example.com/");
   await advanced.click();
   assert(await summary.getByText("api.example.com", { exact: true }).isVisible());
   assert(await summary.getByText("uploads.example.com:8443").isVisible());
@@ -100,12 +110,15 @@ try {
   assert(await input.isDisabled());
   assert.equal(await input.inputValue(), destinations.join("\n"));
   for (const host of destinations) assert(await summary.getByText(host, { exact: true }).isVisible());
+  await save.click();
+  await page.getByText(/adding it to access bundle "Readers" failed/).waitFor();
   const joined = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().endsWith("/bundles/b"));
   await save.click();
   await joined;
   await page.getByText("Example is ready").waitFor();
   assert.equal(credentialPosts, 1);
   assert.equal(rulePosts, 2);
+  assert.equal(bundlePatches, 2);
   template.host_override.required = true;
   await page.goto(origin + "/#/add-service/example?vault=v&bundle=b");
   await page.reload();
@@ -117,6 +130,11 @@ try {
   await input.fill("");
   await summary.getByText("choose destination hosts").waitFor();
   assert.equal(await summary.getByText("default.example.com").count(), 0);
+  template.host_override = { allowed: false, required: false, label: "" };
+  template.hosts = Array.from({ length: 9 }, (_, i) => `fixed-${i}.example.com`);
+  await page.reload();
+  await summary.getByRole("button", { name: "View all 9 destinations" }).click();
+  assert.equal(await allHosts.inputValue(), template.hosts.join("\n"));
   console.log("Multi-host validation, saved destinations and bundle retry passed.");
 } finally {
   await browser.close();
