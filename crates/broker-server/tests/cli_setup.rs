@@ -671,6 +671,22 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["service"], "build");
     assert_eq!(report["bundle"], "build-read");
+    let rule = client
+        .rules(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "build")
+        .unwrap();
+    assert_eq!(report["rule"]["id"], rule.id.to_string());
+    assert_eq!(
+        report["rule"]["allow"]["hosts"],
+        serde_json::json!(["build.example.com"])
+    );
+    assert_eq!(
+        report["rule"]["allow"]["methods"],
+        serde_json::json!(["GET", "HEAD"])
+    );
 
     // --secret-file: the command creates the file, the person fills it in.
     const KEY: &str = "sk-binaryHandoffTestKey0123456789abcdef";

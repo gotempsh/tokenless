@@ -35,7 +35,9 @@ service in the same vault already works.
    bundle. Inspect `tokenless vault list --json`, then
    `tokenless service list --vault <vault> --json` and
    `tokenless bundle list --vault <vault> --json`.
-   Reuse the requested service if it already exists. If the management
+   For each existing service, check its destination and access metadata against
+   the request. Reuse a match without collecting a secret. If the name matches
+   but its scope differs, report the difference before changing access. If the management
    login is missing or stale, have the user run `tokenless login --manage`
    privately. A permission denial needs the appropriate vault role; signing
    in again does not grant it.
@@ -49,7 +51,8 @@ service in the same vault already works.
    Carry the requested access scope across the batch. Use `--read-only` for
    GET/HEAD access. If the CLI cannot express the requested restriction,
    stop before creating a broader rule.
-3. Start one file handoff per requested service. Keep the CLI process alive
+3. Start one file handoff for each missing service only. Skip this step for
+   existing services, including those that still need a rule or bundle change. Keep the CLI process alive
    while the user edits the file. For example, for a read-only custom API:
 
    ```sh
@@ -65,8 +68,11 @@ service in the same vault already works.
    fresh, explicit private path outside the project for simultaneous or
    unrelated handoffs with the same template. If custom hosts are required
    and the installed CLI lacks `--host`, report the version gap.
-4. Wait for that process to finish. Check the reported service, rule,
-   bundle and test outcome. Report `no_probe` as unverified upstream.
+4. Wait for that process to finish. Check the reported service and bundle. Compare `rule.allow.hosts` and
+   `rule.allow.methods` against the requested scope (GET and HEAD for read-only).
+   For a selected bundle, confirm its service list includes the reported service.
+   If an older CLI omits the rule, verify it in the vault’s Rules view or report
+   its scope as unverified. Check `test.outcome` and report `no_probe` as unverified upstream.
    On a timeout or partial save, inspect service and bundle metadata before
    retrying. If storage failed and the file was retained, use the exact
    printed path with the same broker, vault, template and destinations.

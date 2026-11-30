@@ -19,7 +19,7 @@ use broker_server::launcher::trust::shell_word;
 use broker_server::launcher::{skill, LauncherError};
 use serde::Serialize;
 use tokenless_control::model::{
-    AccessBundle, CredentialMeta, CredentialTest, StoredTemplate, TestOutcome,
+    AccessBundle, CredentialMeta, CredentialTest, Rule, StoredTemplate, TestOutcome,
 };
 use tokenless_control::probe::PROBE_TIMEOUT;
 use tokenless_core::ids::{BundleId, CredentialId, RuleId, VaultId};
@@ -250,6 +250,9 @@ pub struct AddArgs {
 /// What `service add --json` prints.
 #[derive(Serialize)]
 struct Added<'a> {
+    /// The rule returned by the broker when the CLI created it directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<&'a Rule>,
     service: &'a str,
     template: &'a str,
     vault: &'a str,
@@ -377,6 +380,7 @@ pub async fn add_service(args: AddArgs) -> Result<ExitCode, CliError> {
     .await;
     if args.json {
         print_json(&Added {
+            rule: Some(&added.rule),
             service: &added.credential.name,
             template: &template.template.id,
             vault: &added.vault.name,
@@ -913,6 +917,7 @@ async fn add_from_web(
     .await;
     if args.json {
         print_json(&Added {
+            rule: None,
             service: &service,
             template: id,
             vault: &vault_name,

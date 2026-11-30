@@ -230,6 +230,7 @@ export function ServiceForm({
       }
       htmlFor="svc-host"
       error={hostProblem}
+      errorId="svc-host-error"
       hint={
         hostsSaved ? "These destinations are already saved with the credential." : isAdmin
           ? required
@@ -241,6 +242,8 @@ export function ServiceForm({
       <Textarea
         rows={2}
         id="svc-host"
+        aria-invalid={hostProblem ? true : undefined}
+        aria-describedby={hostProblem ? "svc-host-error" : undefined}
         placeholder={"api.example.com\nuploads.example.com:8443"}
         value={hostOverride}
         onChange={(e) => onHostOverrideChange(e.target.value)}

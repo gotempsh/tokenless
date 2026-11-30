@@ -70,6 +70,12 @@ try {
   await advanced.click();
   await input.fill("https://api.example.com/only-here");
   assert(await save.isDisabled());
+  await input.blur();
+  await input.focus();
+  assert.equal(await input.getAttribute("aria-invalid"), "true");
+  const errorId = await input.getAttribute("aria-describedby");
+  assert(errorId);
+  assert.equal(await page.locator(`#${errorId}`).textContent(), "Enter a host without a path, query or fragment.");
   await input.fill("api.example.com, uploads.example.com:8443\napi.example.com");
   await advanced.click();
   const summary = page.locator("aside").filter({ hasText: "What will be created" });
@@ -93,6 +99,17 @@ try {
   await page.getByText("Example is ready").waitFor();
   assert.equal(credentialPosts, 1);
   assert.equal(rulePosts, 2);
+  template.host_override.required = true;
+  await page.goto(origin + "/#/add-service/example?vault=v&bundle=b");
+  await page.reload();
+  await input.waitFor();
+  await summary.getByText("choose destination hosts").waitFor();
+  assert.equal(await summary.getByText("default.example.com").count(), 0);
+  await input.fill(destinations[0]);
+  await summary.getByText(destinations[0], { exact: true }).waitFor();
+  await input.fill("");
+  await summary.getByText("choose destination hosts").waitFor();
+  assert.equal(await summary.getByText("default.example.com").count(), 0);
   console.log("Multi-host validation, saved destinations and bundle retry passed.");
 } finally {
   await browser.close();

@@ -482,7 +482,7 @@ function ServicePage({
         </div>
         <aside className="lg:sticky lg:top-20 lg:self-start">
           <Summary
-            hosts={targetHosts(template, hosts)}
+            hosts={template.host_override.required ? hosts : targetHosts(template, hosts)}
             template={template}
             vaultName={vaultName}
             newVault={where.vaultId === NEW_VAULT}
