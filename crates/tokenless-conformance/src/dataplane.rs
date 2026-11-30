@@ -506,11 +506,14 @@ impl Harness {
             .revoke(&self.host, &minted.session.id)
             .await
             .map_err(|e| fail(CHECK, format!("revoking the session: {e}")))?;
-        self.install(CHECK).await?;
-        let cut = self
-            .dataplane
-            .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND)
-            .await;
+        // The report counts connections open when the wait begins. Poll the
+        // waiter before publishing the snapshot that closes this connection.
+        let (cut, installed) = tokio::join!(
+            biased;
+            self.dataplane.session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
+            self.install(CHECK),
+        );
+        installed?;
         check!(
             CHECK,
             matches!(&cut, Ok(report) if report.connections_closed >= 1),
