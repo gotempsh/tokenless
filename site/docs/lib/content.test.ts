@@ -38,10 +38,21 @@ test('the invite example preserves retry files until acceptance succeeds', () =>
   if (!block) throw new Error('Missing invitation acceptance example');
 
   const work = mkdtempSync(join(tmpdir(), 'invite-'));
-  const files = ['invite.json', 'proof.json', 'enrollment.json', 'proof.json~'];
+  const files = ['invite.json', 'enrollment.json'];
   try {
-    for (const file of files) writeFileSync(join(work, file), '{}');
-    const script = 'jq() { echo "{}"; }\ntokenless() { cat >/dev/null; return "$status"; }\n' + block[1];
+    writeFileSync(join(work, 'invite.json'), '{"username":"fixture","invite_token":"invitation"}');
+    writeFileSync(join(work, 'enrollment.json'), '{"secret":"fixture-seed"}');
+    // Run the guide's Python, substituting deterministic terminal input.
+    const script = `python3() {
+  command python3 -c 'import getpass, sys
+getpass.getpass = lambda prompt: "fixture-proof"
+exec(sys.argv[1])' "$2"
+}
+tokenless() {
+  jq -e '.password == "fixture-proof" and .totp_code == "fixture-proof" and .totp_secret == "fixture-seed" and .invite_token == "invitation"' >/dev/null || return 2
+  return "$status"
+}
+` + block[1];
     const accept = (status: number) => Bun.spawnSync(['sh', '-c', script], {
       env: { ...process.env, work, status: String(status) },
     }).exitCode;
@@ -72,6 +83,27 @@ test('invitation setup and inspection can fail without closing the shell or losi
     expect(result.stdout.toString().trim()).toBe(`1 ${work}`);
     expect(readFileSync(file, 'utf8')).toBe('{"invite_token":"fixture"}');
     expect(readdirSync(work)).toEqual(['invite.json']);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('resuming invitation enrollment preserves the scanned seed even when offline', () => {
+  const guide = readFileSync(join(content, 'cli.mdx'), 'utf8');
+  const block = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
+    .find(([, script]) => script.includes('POST /invites/totp'));
+  if (!block) throw new Error('Missing enrollment example');
+  const work = mkdtempSync(join(tmpdir(), 'invite-'));
+  try {
+    const enroll = () => Bun.spawnSync(['sh', '-c',
+      'tokenless() { touch contacted; echo partial; return 1; }\n' + block[1]], { env: { ...process.env, work } });
+    expect(enroll().exitCode).toBe(1);
+    expect(readdirSync(work)).toEqual(['contacted']);
+    rmSync(join(work, 'contacted'));
+    writeFileSync(join(work, 'enrollment.json'), 'original seed');
+    expect(enroll().exitCode).toBe(0);
+    expect(readdirSync(work)).toEqual(['enrollment.json']);
+    expect(readFileSync(join(work, 'enrollment.json'), 'utf8')).toBe('original seed');
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

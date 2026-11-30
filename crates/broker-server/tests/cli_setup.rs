@@ -178,8 +178,16 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
         .unwrap();
     assert!(!minted.token.is_empty());
     let cli = Cli::new(&url, &session);
-    let file = cli.home.path().join("session.token");
-    std::fs::write(&file, &minted.token).unwrap();
+    let mut file = tempfile::NamedTempFile::new_in(cli.home.path()).unwrap();
+    std::io::Write::write_all(&mut file, minted.token.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            file.as_file().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     for (method, path) in [("GET", "/sessions/self"), ("POST", "/sessions/revoke-self")] {
         let out = finish(cli.spawn(&[
             "api",
@@ -187,7 +195,7 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
             method,
             path,
             "--session-token-file",
-            file.to_str().unwrap(),
+            file.path().to_str().unwrap(),
         ]))
         .await;
         assert!(
@@ -195,10 +203,25 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            .unwrap()
-            .is_object());
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let session = if method == "GET" {
+            &value["session"]
+        } else {
+            &value
+        };
+        assert_eq!(session["id"], serde_json::json!(minted.session.id));
     }
+    let denied = finish(cli.spawn(&[
+        "api",
+        "request",
+        "GET",
+        "/sessions/self",
+        "--session-token-file",
+        file.path().to_str().unwrap(),
+    ]))
+    .await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("401"));
 
     assert!(ApiClient::new(&url, None)
         .unwrap()
@@ -1322,6 +1345,41 @@ async fn console_operations_from_the_cli_use_the_persons_server_permissions() {
         panic!("password sign-in")
     };
     sessions.save(&manage).unwrap();
+    // Both a targeted revoke of the other local sign-in and revoke-others
+    // leave the caller available and remove the revoked launch credential.
+    let only_launch = MemoryVault::default();
+    only_launch.save(&launch).unwrap();
+    let launch_id = ConsoleClient::open(&only_launch, &url, &NoPrompts)
+        .unwrap()
+        .sign_ins()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.current)
+        .unwrap()
+        .id;
+    let mut launch = launch;
+    for revoke in [
+        format!("/auth/sign-ins/{launch_id}/revoke"),
+        "/auth/sign-ins/revoke-others".into(),
+    ] {
+        sessions.save(&launch).unwrap();
+        request(&admin, &["POST", &revoke]).await;
+        assert!(sessions.load(&launch.key()).unwrap().is_none());
+        assert!(sessions.load(&manage.key()).unwrap().is_some());
+        let SignIn::Done(fresh) = account::sign_in(
+            &url,
+            &initial.username,
+            &initial.password,
+            None,
+            account::SignInFor::Launch,
+        )
+        .await
+        .unwrap() else {
+            panic!("password sign-in")
+        };
+        launch = fresh;
+    }
     sessions.save(&launch).unwrap();
     request(&admin, &["POST", &route]).await;
     assert!(sessions.load(&manage.key()).unwrap().is_none());
@@ -1341,9 +1399,12 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
     let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let after = revoked.clone();
     let after_revoke = revoked.clone();
+    let listing_unavailable = revoked.clone();
     let app = Router::new()
-        .route("/api/v1/auth/sign-ins", get(move |uri: axum::http::Uri| async move {
-            if uri.query() != Some("page=1&page_size=100") {
+        .route("/api/v1/auth/sign-ins", get(move |uri: axum::http::Uri| {
+            let offline = listing_unavailable.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+            if offline || uri.query() != Some("page=1&page_size=100") {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             let current = serde_json::json!({"id": id, "client":"cli", "device":"test",
@@ -1354,7 +1415,7 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
             let mut rows = vec![others; 100];
             rows[0] = current;
             Ok(axum::Json(serde_json::json!({"items":rows,"total":101,"page":1,"page_size":100})))
-        }))
+        }}))
         .route("/api/v1/auth/sign-ins/{id}/revoke", post(|| async { StatusCode::NO_CONTENT }))
         .route("/api/v1/users/{id}/sign-ins/revoke", post(move || {
             let after = after.clone();
@@ -1435,5 +1496,28 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Local session cleanup failed"));
     std::fs::remove_dir(&lock).unwrap();
+    // The lookup now returns 503. It cannot veto the broker operation.
+    let output = finish(cli.spawn(&[
+        "api",
+        "request",
+        "POST",
+        &format!("/users/{id}/sign-ins/revoke"),
+    ]))
+    .await;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["revoked"],
+        1
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not verify"));
+    let output = finish(cli.spawn(&[
+        "api",
+        "request",
+        "POST",
+        &format!("/auth/sign-ins/{id}/revoke"),
+    ]))
+    .await;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not verify"));
     server.abort();
 }

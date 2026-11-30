@@ -122,7 +122,13 @@ fn keychain_write_lock() -> Result<Vec<std::fs::File>, LauncherError> {
     // A keyring can work without a passwd home (for example, a Linux service account).
     // Use the fixed system temporary directory so TMPDIR cannot split the lock namespace.
     let uid = nix::unistd::Uid::effective().as_raw();
-    keychain_lock_in(Path::new("/tmp"), uid)
+    // Linux PrivateTmp isolates /tmp and /var/tmp while leaving POSIX shared
+    // memory shared with other processes using the same user keyring.
+    #[cfg(target_os = "linux")]
+    let parent = Path::new("/dev/shm");
+    #[cfg(not(target_os = "linux"))]
+    let parent = Path::new("/tmp");
+    keychain_lock_in(parent, uid)
 }
 
 #[cfg(unix)]
@@ -145,10 +151,23 @@ fn keychain_lock_in(parent: &Path, uid: u32) -> Result<Vec<std::fs::File>, Launc
         let mut dirs = Vec::new();
         let entries = match parent.read_dir() {
             Ok(entries) => entries,
-            // A previously established private primary is accessible in a
-            // search-only temp root even when its siblings cannot be listed.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && primary_private() => {
-                return Ok(vec![primary.clone()])
+            // A search-only parent still permits creating the primary or
+            // opening a private primary created by a concurrent writer.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !primary_private() {
+                    match std::fs::DirBuilder::new().mode(0o700).create(&primary) {
+                        Ok(()) => (),
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::AlreadyExists
+                                && primary_private() => {}
+                        Err(err) => {
+                            return Err(
+                                SessionFiles::io(format!("creating {}", primary.display()))(err),
+                            )
+                        }
+                    }
+                }
+                return Ok(vec![primary.clone()]);
             }
             Err(e) => return Err(SessionFiles::io("listing keychain lock directories".into())(e)),
         };
@@ -1455,13 +1474,11 @@ impl<'p> ConsoleClient<'p> {
         .await
     }
 
-    /// Snapshot the other login before an account-wide revocation. Match the
-    /// broker's user ID even if a saved username has since changed.
-    pub async fn other_saved_session_for(
+    /// Snapshot the opposite local session slot before submitting a revocation.
+    pub fn other_saved_client(
         &self,
         vault: &dyn SessionVault,
-        target: UserId,
-    ) -> Result<Option<SavedSession>, LauncherError> {
+    ) -> Result<Option<Self>, LauncherError> {
         let key = if self.session.manage {
             self.session.server.clone()
         } else {
@@ -1475,16 +1492,11 @@ impl<'p> ConsoleClient<'p> {
                 "the other saved login points to a different broker",
             ));
         }
-        let other = Self {
+        Ok(Some(Self {
             session,
             http: self.http.clone(),
             prompter: self.prompter,
-        };
-        match other.me().await {
-            Ok(user) if user.id == target => Ok(Some(other.session)),
-            Ok(_) | Err(LauncherError::NotSignedIn { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        }))
     }
 
     /// The signed-in person, which also proves the saved session still works.
@@ -1894,6 +1906,7 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();
         let uid = nix::unistd::Uid::effective().as_raw();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
         let acquired = keychain_lock_in(tmp.path(), uid).unwrap();
         let inode = acquired[0].metadata().unwrap().ino();
         drop(acquired);

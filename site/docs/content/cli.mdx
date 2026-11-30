@@ -90,38 +90,66 @@ path so you can resume in the same directory after an interruption.
 work=$(mktemp -d) && printf 'Invitation directory: %s\n' "$work"
 ```
 
-After creation succeeds, open `invite.json` inside that directory in your
-editor (for example, `vi "$work/invite.json"` or `code --wait "$work/invite.json"`).
-Save the invitation token and your chosen username as the JSON fields
-`invite_token` and `username`. Inspect the offered access:
+In the same terminal, run this once to enter the invitation token and chosen
+username. Python 3 reads the token privately from the terminal. On a retry,
+use the existing file in the printed directory.
+
+```sh
+( cd "${work:?Set work to your invitation directory}" &&
+  python3 -c 'import getpass, json
+data = {"username": input("Username: "), "invite_token": getpass.getpass("Invitation token: ")}
+with open("invite.json", "x") as f:
+    json.dump(data, f)' )
+```
+
+Inspect the offered access. If the broker is offline, retry this step with
+the same file.
 
 ```sh
 ( jq -e '{invite_token}' "${work:?Set work to your invitation directory}/invite.json" |
     tokenless api request POST /invites/inspect --anonymous --input - )
 ```
 
-If inspection fails, retry the inspection with the same file. Once you have
-checked the offered access, request enrollment:
+After checking the offered access, request enrollment. This block preserves
+a previously saved enrollment when resumed and discards partial responses.
 
 ```sh
-( umask 077
-  tokenless api request POST /invites/totp --anonymous \
-    --input "${work:?Set work to your invitation directory}/invite.json" > "$work/enrollment.json" )
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  if [ ! -f enrollment.json ]; then
+    pending=$(mktemp ./enrollment.XXXXXXXX) || exit 1
+    trap 'rm -f -- "$pending"' EXIT
+    tokenless api request POST /invites/totp --anonymous --input invite.json > "$pending" &&
+      jq -e '.secret and .otpauth_url' "$pending" >/dev/null &&
+      ln "$pending" enrollment.json
+  fi )
 ```
 
-Open `enrollment.json` locally and add its `otpauth_url` or `secret` to your
-authenticator. In the same directory, use your editor to save `proof.json`
-with your chosen `password` and the current `totp_code` as JSON strings.
-Accept with the original enrollment. If the code expires, update the code
-in `proof.json` and repeat this last block. Success removes the private
-directory, including editor backups.
+In your private terminal, use `jq -r '.otpauth_url' "$work/enrollment.json"`
+to register the saved enrollment with your authenticator. Keep the terminal
+output private. Enter your chosen password and current code when prompted
+below. Both go directly to the CLI through a pipe. If the broker rejects an
+expired code, repeat this block using the same enrollment and a fresh code.
 
 ```sh
-( jq -s '.[0] + .[1] + {totp_secret: .[2].secret}' \
-    "${work:?Set work to your invitation directory}/invite.json" "$work/proof.json" "$work/enrollment.json" |
+( cd "${work:?Set work to your invitation directory}" || exit 1
+  python3 -c 'import getpass, json
+with open("invite.json") as f:
+    data = json.load(f)
+with open("enrollment.json") as f:
+    data["totp_secret"] = json.load(f)["secret"]
+data["password"] = getpass.getpass("New password: ")
+data["totp_code"] = getpass.getpass("Authenticator code: ")
+print(json.dumps(data))' |
     tokenless api request POST /invites/accept --anonymous --input - ) &&
   rm -rf -- "$work" && unset work
 ```
+
+If the acceptance response is lost or a retry says the invitation was consumed,
+run `tokenless login --server <broker-url> --username <chosen-username>` on
+the same broker. After you confirm sign-in with the password and authenticator,
+remove the saved invitation and seed with `rm -rf -- "${work:?}" && unset work`.
+If sign-in fails, keep the directory private and check the invitation status
+with the administrator before requesting another enrollment.
 
 ## `serve`
 

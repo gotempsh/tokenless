@@ -161,21 +161,53 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
         // Identify the requesting session before revoking it. A successful
         // revoke on an older broker carries no session metadata.
         let parts: Vec<_> = route.trim_start_matches('/').split('/').collect();
-        let mut other_revoked = Ok(None);
-        let revokes_current = match (method.as_str(), parts.as_slice()) {
-            ("POST", ["auth", "sign-ins", id, "revoke"]) => match decode_id(id) {
-                Some(id) => client.is_current_sign_in(id).await?,
-                None => false,
-            },
-            ("POST", ["users", id, "sign-ins", "revoke"]) => match decode_id(id) {
-                Some(id) => {
-                    other_revoked = client.other_saved_session_for(&store, id).await;
-                    client.me().await?.id == id
+        // Cleanup lookups are best effort. Their failure must never prevent
+        // the requested broker operation from being sent.
+        let mut revokes_current = Ok(false);
+        let other_revoked: Result<_, LauncherError> = async {
+            match (method.as_str(), parts.as_slice()) {
+                ("POST", ["auth", "sign-ins", raw, "revoke"]) => {
+                    let Some(id) = decode_id(raw) else {
+                        return Ok(None);
+                    };
+                    revokes_current = client.is_current_sign_in(id).await;
+                    if matches!(revokes_current, Ok(true)) {
+                        return Ok(None);
+                    }
+                    if let Some(other) = client.other_saved_client(&store)? {
+                        if other.is_current_sign_in(id).await? {
+                            return Ok(Some(other.session().clone()));
+                        }
+                    }
                 }
-                None => false,
-            },
-            _ => false,
-        };
+                ("POST", ["users", raw, "sign-ins", "revoke"]) => {
+                    let Some(id) = decode_id(raw) else {
+                        return Ok(None);
+                    };
+                    revokes_current = client.me().await.map(|user| user.id == id);
+                    if let Some(other) = client.other_saved_client(&store)? {
+                        if other.me().await?.id == id {
+                            return Ok(Some(other.session().clone()));
+                        }
+                    }
+                }
+                (
+                    "POST",
+                    ["auth", "password" | "authenticator"]
+                    | ["auth", "authenticator", "remove"]
+                    | ["auth", "sign-ins", "revoke-others"],
+                ) => {
+                    if let Some(other) = client.other_saved_client(&store)? {
+                        if other.me().await?.id == client.me().await?.id {
+                            return Ok(Some(other.session().clone()));
+                        }
+                    }
+                }
+                _ => (),
+            }
+            Ok(None)
+        }
+        .await;
         let response = client
             .request(method, &path, body, "calling the management API")
             .await;
@@ -200,8 +232,10 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                     );
                 }
             };
-            if clears_session || revokes_current {
+            if clears_session || matches!(revokes_current, Ok(true)) {
                 forget(client.session());
+            } else if let Err(error) = revokes_current {
+                eprintln!("Broker operation succeeded. Could not verify the current saved sign-in for cleanup: {error}");
             }
             match &other_revoked {
                 Ok(Some(session)) => forget(session),
