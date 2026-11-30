@@ -1,15 +1,32 @@
 // SPDX-FileCopyrightText: 2026 tokenless contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Publish a fresh kernel key on each login. A conditional delete holds the
-//! serial of the key it inspected, so a concurrent replacement survives even
-//! across mount namespaces. No filesystem participates in a keyring update.
+//! Publish new logins under the native key description for compatibility.
+//! Older clients can change a key in place, so conditional cleanup records
+//! the revoked credential's fingerprint separately from the mutable key.
 
 use super::{decode, keychain_outcome, Keychain, LauncherError, KEYCHAIN_SERVICE};
 use chrono::{DateTime, Utc};
 use keyring::keyutils::{decode_error, KeyutilsCredential};
 use linux_keyutils::{Key, KeyRing, KeyRingIdentifier};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+fn ttl(expires_at: DateTime<Utc>) -> usize {
+    let seconds = expires_at
+        .signed_duration_since(Utc::now())
+        .num_seconds()
+        .saturating_add(1)
+        .max(1);
+    usize::try_from(seconds).unwrap_or(usize::MAX)
+}
+
+fn forgotten_marker(json: &str) -> String {
+    format!(
+        "tokenless-forgotten:{}",
+        hex::encode(Sha256::digest(json.as_bytes()))
+    )
+}
 
 fn slot(name: &str) -> keyring::Result<KeyutilsCredential> {
     KeyutilsCredential::new_with_target(None, KEYCHAIN_SERVICE, name)
@@ -98,15 +115,37 @@ impl Slot {
         format!("tokenless-published:{}", key.get_id().as_raw_id())
     }
 
+    // Install the marker before retaining a backup, including when importing
+    // a stock login or restoring the primary after persistent-ring expiry.
+    fn mark_primary(&self, ring: KeyRing, key: Key) -> keyring::Result<Key> {
+        let description = Self::marker(key);
+        if let Some(marker) = search(ring, &description)? {
+            return Ok(marker);
+        }
+        #[derive(serde::Deserialize)]
+        struct Deadline {
+            expires_at: DateTime<Utc>,
+        }
+        let json = Zeroizing::new(key.read_to_vec().map_err(decode_error)?);
+        let marker = ring.add_key(&description, b"1").map_err(decode_error)?;
+        if let Ok(session) = serde_json::from_slice::<Deadline>(&json) {
+            marker
+                .set_timeout(ttl(session.expires_at))
+                .map_err(decode_error)?;
+        }
+        Ok(marker)
+    }
+
     fn native_key(&self) -> keyring::Result<Option<StoredKey>> {
         let Some(persistent) = self.native.persistent else {
             return Ok(self.find(&self.native.description)?.map(StoredKey::direct));
         };
         if let Some(key) = search(persistent, &self.native.description)? {
+            let marker = self.mark_primary(persistent, key)?;
             self.user.link_key(key).map_err(decode_error)?;
             return Ok(Some(StoredKey {
                 secret: key,
-                companion: search(persistent, &Self::marker(key))?,
+                companion: Some(marker),
             }));
         }
         let mut backup = search(self.user, &self.native.description)?;
@@ -131,8 +170,12 @@ impl Slot {
             return Ok(None);
         }
         // A session link may have survived a persistent-ring expiry.
+        let marker = self.mark_primary(persistent, key)?;
         self.pin(key)?;
-        Ok(Some(StoredKey::direct(key)))
+        Ok(Some(StoredKey {
+            secret: key,
+            companion: Some(marker),
+        }))
     }
 
     fn lookup(&self) -> keyring::Result<Option<StoredKey>> {
@@ -165,9 +208,10 @@ impl Slot {
         if let Some(index) = self.find(&old_description)? {
             match read(index) {
                 Ok(id) => {
-                    let generation = uuid::Uuid::parse_str(&id).map_err(|_| {
-                        keyring::Error::Invalid("session index".into(), "invalid generation".into())
-                    })?;
+                    let Ok(generation) = uuid::Uuid::parse_str(&id) else {
+                        invalidate(index)?;
+                        return Ok(None);
+                    };
                     if let Some(key) = self.find(&format!("tokenless-login:{generation}"))? {
                         return Ok(Some(StoredKey {
                             secret: key,
@@ -175,7 +219,7 @@ impl Slot {
                         }));
                     }
                 }
-                Err(keyring::Error::NoEntry) => (),
+                Err(keyring::Error::NoEntry | keyring::Error::BadEncoding(_)) => (),
                 Err(error) => return Err(error),
             }
             invalidate(index)?;
@@ -189,14 +233,9 @@ impl Slot {
         expires_at: DateTime<Utc>,
         previous: Option<StoredKey>,
     ) -> keyring::Result<()> {
-        let seconds = expires_at
-            .signed_duration_since(Utc::now())
-            .num_seconds()
-            .saturating_add(1)
-            .max(1);
-        let ttl = usize::try_from(seconds).unwrap_or(usize::MAX);
-        // add_key updates an existing user key in place. Stage in a fresh
-        // thread keyring so an observed serial always denotes just one login.
+        let ttl = ttl(expires_at);
+        // Stage in a fresh thread ring so publication by this CLI replaces
+        // the primary link atomically. Stock clients can still update in place.
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .spawn_scoped(scope, || {
@@ -293,7 +332,14 @@ impl Keychain {
     }
 
     pub(super) fn get(name: &str) -> keyring::Result<Option<Zeroizing<String>>> {
-        Ok(read_slot(name, read)?.map(|(_, value)| value))
+        let Some((_, value)) = read_slot(name, read)? else {
+            return Ok(None);
+        };
+        let slot = Slot::open(name)?;
+        if slot.find(&forgotten_marker(&value))?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(value))
     }
 
     pub(super) fn set(name: &str, json: &str, expires_at: DateTime<Utc>) -> keyring::Result<()> {
@@ -328,13 +374,31 @@ pub(super) fn remove_keychain_entry(
     let Some(found) = keychain_outcome(name, "reading", read_slot(name, read))? else {
         return Ok(None);
     };
-    let Some((key, json)) = found else {
+    let Some((_, json)) = found else {
         return Ok(Some(false));
     };
-    if decode(name, &json)?.token != token {
+    let session = decode(name, &json)?;
+    if session.key() != name || session.token != token {
         return Ok(Some(false));
     }
-    keychain_outcome(name, "removing", key.remove())
+    // The stock CLI can update this serial between the read and an
+    // invalidate. Suppress exactly the observed value until its token expires.
+    keychain_outcome(
+        name,
+        "forgetting",
+        forget_value(name, &json, session.expires_at),
+    )
+}
+
+fn forget_value(name: &str, json: &str, expires_at: DateTime<Utc>) -> keyring::Result<bool> {
+    let slot = Slot::open(name)?;
+    let marker = slot
+        .user
+        .add_key(&forgotten_marker(json), b"1")
+        .map_err(decode_error)?;
+    marker.set_timeout(ttl(expires_at)).map_err(decode_error)?;
+    slot.pin(marker)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -380,14 +444,15 @@ mod tests {
             .is_none());
         assert!(search(slot.user, &old_index).unwrap().is_none());
 
-        // A previous CLI build could leave its pointer to a missing key.
-        slot.user
-            .add_key(&old_index, uuid::Uuid::new_v4().to_string().as_bytes())
-            .unwrap();
-        slot.native.set_password("later").unwrap();
-        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "later");
-        assert!(search(slot.user, &old_index).unwrap().is_none());
-        assert!(Keychain::remove(&name).unwrap());
+        // Both a missing generation and a malformed pointer are recoverable.
+        let missing = uuid::Uuid::new_v4().to_string();
+        for pointer in [missing.as_bytes(), b"damaged legacy generation", &[0xff]] {
+            slot.user.add_key(&old_index, pointer).unwrap();
+            slot.native.set_password("later").unwrap();
+            assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "later");
+            assert!(search(slot.user, &old_index).unwrap().is_none());
+            assert!(Keychain::remove(&name).unwrap());
+        }
     }
 
     #[test]
@@ -424,19 +489,26 @@ mod tests {
         if slot(&name).unwrap().persistent.is_none() {
             return;
         }
-        Keychain::set(&name, "first", expiry()).unwrap();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    keyutils_raw::keyctl_join_session_keyring(None).unwrap();
-                    let native = slot(&name).unwrap();
-                    native.set_password("second").unwrap();
-                    native.delete_credential().unwrap();
-                })
-                .join()
-                .unwrap()
-        });
-        assert!(Keychain::get(&name).unwrap().is_none());
+        for stock in [false, true] {
+            if stock {
+                slot(&name).unwrap().set_password("first").unwrap();
+            } else {
+                Keychain::set(&name, "first", expiry()).unwrap();
+            }
+            assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), "first");
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        keyutils_raw::keyctl_join_session_keyring(None).unwrap();
+                        let native = slot(&name).unwrap();
+                        native.set_password("second").unwrap();
+                        native.delete_credential().unwrap();
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert!(Keychain::get(&name).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -513,9 +585,18 @@ mod tests {
             remove_keychain_entry(&name, Some("fixture")).unwrap(),
             Some(true)
         );
-        assert!(search(slot.user, &slot.native.description)
-            .unwrap()
-            .is_none());
+        assert!(Keychain::get(&name).unwrap().is_none());
+        // The stock CLI can reuse this very serial. A delayed forget of the
+        // first value must preserve the newly written login on both clients.
+        use keyring::credential::CredentialApi;
+        slot.native.get_password().unwrap();
+        let previous = lookup(&name).unwrap().unwrap().secret;
+        let replacement = json.replace("fixture", "replacement");
+        slot.native.set_password(&replacement).unwrap();
+        assert_eq!(lookup(&name).unwrap().unwrap().secret, previous);
+        forget_value(&name, &json, expiry()).unwrap();
+        assert_eq!(Keychain::get(&name).unwrap().unwrap().as_str(), replacement);
+        assert_eq!(slot.native.get_password().unwrap(), replacement);
         assert!(search(slot.user, &old_index).unwrap().is_none());
         Keychain::set(&name, &json, Utc::now()).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -270,18 +270,14 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                         return Ok(None);
                     };
                     revokes_current = client.me().await.map(|user| user.id == id);
-                    let other = client.other_saved_client(&store)?;
                     if matches!(revokes_current, Ok(true)) {
                         affected_username = Some(client.session().username.clone());
-                        return Ok(other
+                        return Ok(client
+                            .other_saved_client(&store)?
                             .filter(|other| other.session().username == client.session().username)
                             .map(|other| other.session().clone()));
                     }
-                    if other
-                        .is_some_and(|other| other.session().username != client.session().username)
-                    {
-                        other_target = Some(id);
-                    }
+                    other_target = Some(id);
                 }
                 (
                     "POST",
@@ -332,11 +328,6 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
             };
             if let Some(username) = disabled_username {
                 affected_username = Some(username);
-            } else if let Some(id) = other_target {
-                match client.username_by_id(id).await {
-                    Ok(username) => affected_username = Some(username),
-                    Err(error) => eprintln!("Broker operation succeeded. Could not verify the affected account for cleanup: {error}"),
-                }
             }
             let forget = |session| {
                 if let Err(error) = store.forget(session) {
@@ -355,8 +346,24 @@ pub async fn run(command: Command) -> Result<ExitCode, CliError> {
                 Ok(None) => {}
                 Err(error) => eprintln!("Revocation succeeded. Could not verify the other saved sign-in for cleanup: {error}"),
             }
-            if let Some(username) = affected_username {
-                client.reconcile_saved_sessions(&store, &username).await;
+            if affected_username.is_some() || other_target.is_some() {
+                let saved = client.saved_for_cleanup(&store);
+                if let Some(id) = other_target {
+                    if saved
+                        .iter()
+                        .any(|s| s.username != client.session().username)
+                    {
+                        match client.username_by_id(id).await {
+                            Ok(username) => affected_username = Some(username),
+                            Err(error) => eprintln!("Broker operation succeeded. Could not verify the affected account for cleanup: {error}"),
+                        }
+                    }
+                }
+                if let Some(username) = affected_username {
+                    client
+                        .reconcile_saved_sessions(&store, saved, &username)
+                        .await;
+                }
             }
             return written;
         }

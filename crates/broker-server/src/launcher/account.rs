@@ -622,17 +622,17 @@ impl SessionStore {
     }
 }
 
+fn load_keychain_session(key: &str) -> Result<Option<SavedSession>, LauncherError> {
+    match keychain_outcome(key, "reading", Keychain::get(key))?.flatten() {
+        Some(json) => decode_slot(key, &json),
+        None => Ok(None),
+    }
+}
+
 impl SessionVault for SessionStore {
     fn load(&self, server: &str) -> Result<Option<SavedSession>, LauncherError> {
-        match Keychain::get(server) {
-            Ok(Some(json)) => {
-                if let Some(session) = decode_slot(server, &json)? {
-                    return Ok(Some(session));
-                }
-            }
-            Ok(None) => {}
-            Err(e) if keychain_unavailable(&e) => {}
-            Err(e) => return Err(keychain("reading", server, e)),
+        if let Some(session) = load_keychain_session(server)? {
+            return Ok(Some(session));
         }
         match &self.files {
             Some(files) => files.load(server),
@@ -1540,25 +1540,47 @@ impl<'p> ConsoleClient<'p> {
         }))
     }
 
-    /// Recheck both slots after the broker commits. A login saved while the
-    /// request was in flight can itself be among the revoked sessions.
-    pub async fn reconcile_saved_sessions(&self, store: &SessionStore, username: &str) {
+    // Revocation acts on server sessions. Either backend can contain a distinct
+    // saved token for the same slot, even when ordinary loading prefers the keychain.
+    pub fn saved_for_cleanup(&self, store: &SessionStore) -> Vec<SavedSession> {
+        let mut sessions = Vec::new();
         for key in [
             self.session.server.clone(),
             manage_key(&self.session.server),
         ] {
+            let credential = load_keychain_session(&key);
+            let file = store
+                .files
+                .as_ref()
+                .map_or(Ok(None), |files| files.load(&key));
+            for result in [credential, file] {
+                match result {
+                    Ok(Some(session)) if session.server == self.session.server => {
+                        if !sessions.iter().any(|s: &SavedSession| s.key() == key && s.token == session.token) {
+                            sessions.push(session);
+                        }
+                    }
+                    Err(error) => eprintln!("Broker operation succeeded. Could not read a saved sign-in for cleanup: {error}"),
+                    _ => (),
+                }
+            }
+        }
+        sessions
+    }
+
+    /// Recheck both slots after the broker commits. A login saved while the
+    /// request was in flight can itself be among the revoked sessions.
+    pub async fn reconcile_saved_sessions(
+        &self,
+        store: &SessionStore,
+        sessions: Vec<SavedSession>,
+        username: &str,
+    ) {
+        for session in sessions
+            .into_iter()
+            .filter(|session| session.username == username)
+        {
             let result = async {
-                let Some(session) = store.load(&key)? else {
-                    return Ok(());
-                };
-                if session.key() != key || session.server != self.session.server {
-                    return Err(LauncherError::config(
-                        "saved sign-in belongs to a different broker or login slot",
-                    ));
-                }
-                if session.username != username {
-                    return Ok(());
-                }
                 let candidate = Self {
                     session,
                     http: self.http.clone(),
@@ -2098,6 +2120,51 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         (base, task)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reconciliation_removes_a_revoked_file_hidden_by_a_live_keychain_login() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let (base, task) = serve_test_api(Router::new().route(
+            "/api/v1/auth/me",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = SessionFiles::new(dir.path());
+        let store = SessionStore::new(Some(SessionFiles::new(dir.path())));
+        for manage in [false, true] {
+            let active = SavedSession {
+                manage,
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                ..session(&base)
+            };
+            if let Err(error) = Keychain::has_entry(&active.key()) {
+                assert!(keychain_unavailable(&error), "{error}");
+                task.abort();
+                return;
+            }
+            assert_eq!(store.store(&active).unwrap(), Stored::Keychain);
+            let revoked = SavedSession {
+                username: "other".into(),
+                token: "revoked-fixture".into(),
+                ..active.clone()
+            };
+            files.save(&revoked).unwrap();
+            let client = ConsoleClient::open(&store, &base, &ExpectedPrompt("unused")).unwrap();
+            let saved = client.saved_for_cleanup(&store);
+            client
+                .reconcile_saved_sessions(&store, saved, &revoked.username)
+                .await;
+            assert!(files.load(&revoked.key()).unwrap().is_none());
+            assert_eq!(
+                store.load(&active.key()).unwrap().unwrap().token,
+                active.token
+            );
+            store.delete(&active.key()).unwrap();
+        }
+        task.abort();
     }
 
     struct ExpectedPrompt(&'static str);

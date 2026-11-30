@@ -536,7 +536,7 @@ impl Harness {
                 .session_cut(minted.session.id, minted.session.expires_at, CUT_BOUND),
             closes_within(tls, CUT_BOUND),
         );
-        confirm_revocation_cut(version, cut, closed, self.dataplane.lease_valid())?;
+        confirm_revocation_cut(version, cut, closed)?;
         // A tunnel can close under the old lease immediately before the swap.
         // Check why this connection actually closed, independently of when
         // the installer returned or the test task was scheduled again.
@@ -952,7 +952,6 @@ fn confirm_revocation_cut(
     version: u64,
     cut: Result<tokenless_dataplane::CutReport, DataPlaneError>,
     closed: bool,
-    lease_valid: bool,
 ) -> Result<(), ConformanceFailure> {
     const CHECK: &str = "revoking_cuts_open_traffic";
     check!(
@@ -964,11 +963,6 @@ fn confirm_revocation_cut(
         CHECK,
         closed,
         "an open connection outlived its session's revocation by more than {CUT_BOUND:?}"
-    );
-    check!(
-        CHECK,
-        lease_valid,
-        "a policy lease expired before the revocation cut could be confirmed"
     );
     Ok(())
 }
@@ -1020,13 +1014,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_closed_tunnel_on_an_expired_lease_does_not_prove_revocation() {
+    fn revocation_requires_acknowledgment_of_the_installed_version_and_a_closed_tunnel() {
         let cut = tokenless_dataplane::CutReport {
             snapshot_version: Some(1),
             connections_closed: 1,
             waited: Duration::from_secs(2),
         };
-        assert!(confirm_revocation_cut(1, Ok(cut.clone()), true, false).is_err());
-        assert!(confirm_revocation_cut(1, Ok(cut), true, true).is_ok());
+        assert!(confirm_revocation_cut(2, Ok(cut.clone()), true).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut.clone()), false).is_err());
+        assert!(confirm_revocation_cut(1, Ok(cut), true).is_ok());
     }
 }

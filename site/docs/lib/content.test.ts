@@ -31,6 +31,29 @@ test('diagrams are Mermaid, never drawn in a code block', () => {
   expect(drawn).toEqual([]);
 });
 
+test('disabling a rule requires its matching id and a revision from the GET', () => {
+  const guide = readFileSync(join(content, 'cli.mdx'), 'utf8');
+  const script = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm), match => match[1])
+    .find(body => body.includes('request PATCH'))!;
+  const work = mkdtempSync(join(tmpdir(), 'rule-'));
+  try {
+    const patch = (reply: object) => {
+      writeFileSync(join(work, 'rule.json'), JSON.stringify(reply));
+      return Bun.spawnSync(['sh', '-c', 'tokenless() { touch called; cat; }\n' + script],
+        {cwd: work, env: {...process.env, rule_id: 'rule-a'}});
+    };
+    for (const reply of [{error: 'offline'}, {id: 'rule-a', updated_at: null}, {id: 'rule-b', updated_at: 'other'}]) {
+      expect(patch(reply).exitCode).not.toBe(0);
+      expect(readdirSync(work)).toEqual(['rule.json']);
+    }
+    const result = patch({id: 'rule-a', updated_at: '2026-01-15T12:34:56.789Z'});
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toEqual({expected_updated_at: '2026-01-15T12:34:56.789Z', enabled: false});
+  } finally {
+    rmSync(work, {recursive: true, force: true});
+  }
+});
+
 test('only verified sign-in cleans the invitation files on their original broker', () => {
   const guide = readFileSync(join(content, 'cli.mdx'), 'utf8');
   const block = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
@@ -124,6 +147,12 @@ test('resuming invitation enrollment preserves the scanned seed even when offlin
     expect(enroll().exitCode).toBe(1);
     expect(readFileSync(join(work, 'enrollment.json'), 'utf8')).toBe(short);
     const seed = enrollment('A'.repeat(32));
+    for (const query of ['digits=8', 'algorithm=SHA256', 'period=60', 'digits=6&digits=8', 'digits=']) {
+      const incompatible = JSON.parse(seed);
+      incompatible.otpauth_url += '&' + query;
+      writeFileSync(join(work, 'enrollment.json'), JSON.stringify(incompatible));
+      expect(enroll().exitCode).toBe(1);
+    }
     writeFileSync(join(work, 'enrollment.json'), seed);
     expect(enroll().exitCode).toBe(0);
     expect(readdirSync(work).sort()).toEqual(['enrollment.json', 'invite.json']);
@@ -141,6 +170,9 @@ test('resuming invitation enrollment preserves the scanned seed even when offlin
     const rename = Array.from(guide.matchAll(/^```sh\n([\s\S]*?)^```/gm))
       .find(([, script]) => script.includes("New username:"));
     if (!rename) throw new Error('Missing username conflict recovery');
+    rmSync(join(work, 'enrollment.json'));
+    expect(Bun.spawnSync(['sh', '-c', rename[1]], {env: {...process.env, work}, stdin: Buffer.from('Ana\n')}).exitCode).not.toBe(0);
+    expect(JSON.parse(readFileSync(join(work, 'invite.json'), 'utf8')).username).toBe('user');
     const change = Bun.spawnSync(['sh', '-c', rename[1]], {env: {...process.env, work}, stdin: Buffer.from('new-user\n')});
     expect(change.exitCode).toBe(0);
     expect(readdirSync(work)).toEqual(['invite.json']);

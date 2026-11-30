@@ -1531,6 +1531,75 @@ async fn self_revocation_without_a_cookie_header_forgets_only_the_revoked_login(
 }
 
 #[tokio::test]
+async fn admin_revocation_finds_a_target_login_saved_during_the_post() {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let now = chrono::Utc::now();
+    let admin = account::SavedSession {
+        server: base.clone(),
+        username: "operator".into(),
+        manage: true,
+        token: "admin-fixture".into(),
+        csrf_token: "csrf-fixture".into(),
+        expires_at: now + chrono::Duration::hours(1),
+        totp_enrolled: false,
+    };
+    let cli = Cli::new(&base, &admin);
+    let dir = cli.home.path().join(".config/tokenless/sessions");
+    let files = account::SessionFiles::new(&dir);
+    let target = account::SavedSession {
+        username: "target".into(),
+        token: "target-fixture".into(),
+        manage: false,
+        ..admin.clone()
+    };
+    let target_id = uuid::Uuid::new_v4();
+    let admin_id = uuid::Uuid::new_v4();
+    let app = Router::new()
+        .route("/api/v1/users/{id}/sign-ins/revoke", post(move || {
+            account::SessionFiles::new(&dir).save(&target).unwrap();
+            async { Json(serde_json::json!({"revoked":1})) }
+        }))
+        .route("/api/v1/users", get(move || async move {
+            Json(serde_json::json!({"items":[{"id":target_id,"username":"target","role":"member","created_at":now,"totp_enrolled":false}],"total":1,"page":1,"page_size":100}))
+        }))
+        .route("/api/v1/auth/me", get(move |headers: HeaderMap| async move {
+            if headers["cookie"].to_str().unwrap().contains("admin-fixture") {
+                Ok(Json(serde_json::json!({"user":{"id":admin_id,"username":"operator","role":"admin","created_at":now,"totp_enrolled":false}})))
+            } else { Err(StatusCode::UNAUTHORIZED) }
+        }));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(files.load(&base).unwrap().is_none());
+    let output = finish(cli.spawn(&[
+        "api",
+        "request",
+        "POST",
+        &format!("/users/{target_id}/sign-ins/revoke"),
+    ]))
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        files.load(&base).unwrap().is_none(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        files.load(&admin.key()).unwrap().unwrap().token,
+        admin.token
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn bulk_revocation_rechecks_a_management_login_saved_during_the_request() {
     use axum::{
         http::{HeaderMap, StatusCode},
