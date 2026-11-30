@@ -12,7 +12,7 @@ try {
   const origin = "http://console.test";
   const template = {
     id: "example", version: 1, name: "Example", description: "", kind: "http",
-    hosts: ["default.example.com"], host_override: { allowed: true, required: false },
+    hosts: ["default.example.com"], host_override: { allowed: true, required: false, label: "Service endpoint" },
     allow: { paths: ["/*"], methods: ["*"] }, credential_fields: [{ name: "key", label: "Key", required: true }],
     injection: { method: "bearer", field: "key" },
   };
@@ -60,7 +60,7 @@ try {
   await page.goto(origin + "/#/add-service/example?vault=v&bundle=b");
   const advanced = page.getByRole("button", { name: "Custom hosts and headers" });
   await advanced.click();
-  const input = page.getByLabel("Destination hosts");
+  const input = page.getByLabel("Service endpoint");
   const save = page.getByRole("button", { name: "Add to Readers", exact: true });
   await input.fill(",");
   assert(await save.isDisabled());

@@ -224,7 +224,7 @@ export function ServiceForm({
     <Field
       label={
         <>
-          Destination hosts
+          {template.host_override.label || "Destination hosts"}
           {!required && <span className="font-normal text-muted-foreground"> (optional)</span>}
         </>
       }
