@@ -313,6 +313,7 @@ mod tests {
         placeholders: Vec<DiscoveredPlaceholder>,
     ) -> DiscoveredService {
         DiscoveredService {
+            grant_expires_at: None,
             rule_id: RuleId::new(),
             rule: format!("{credential} rule"),
             credential: credential.into(),

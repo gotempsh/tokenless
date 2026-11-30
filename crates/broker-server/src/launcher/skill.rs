@@ -1058,6 +1058,51 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_checks_bundle_rules_before_reusing_a_service() {
+        let instructions = SKILL_MD.split_whitespace().collect::<Vec<_>>().join(" ");
+        for requirement in [
+            "`expires_at` against the current time before reuse",
+            "At or after that timestamp, report the credential as expired",
+            "GET /bundles/<bundle-id>",
+            "GET /rules/<rule-id>",
+            "Inspect every enabled rule in the bundle, including other credentials",
+            "If top matches send different credentials, the proxy returns 403",
+            "check only the selected rule’s `allow.mcp_tools`",
+            "There is no fallback after a tool refusal",
+            "report the scope as unverified",
+        ] {
+            assert!(instructions.contains(requirement), "missing: {requirement}");
+        }
+    }
+
+    #[test]
+    fn onboarding_checks_running_sessions_after_the_bundle_changes() {
+        let instructions = SKILL_MD
+            .split("## 1. See what you can reach")
+            .next()
+            .unwrap();
+        let instructions = instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for step in [
+            "configured for newly minted bundle sessions",
+            "It can still show a revoked session",
+            "fresh broker discovery omits the remaining request budget",
+            "Without a live outcome, report the configured grant and leave workload access unverified",
+            "run `tokenless session info --json` inside that workload",
+            "compare the current time with `grant_expires_at`",
+            "exclude the rule and repeat rule selection",
+            "original `--request-limit`",
+            "carry forward only the remaining allowance",
+            "leave the workload in place",
+            "report effective access for that request as unverified",
+        ] {
+            assert!(instructions.contains(step), "missing: {step}");
+        }
+    }
+
+    #[test]
     fn the_skill_moves_keys_into_a_vault_without_seeing_them() {
         // Outside the broker the skill is what suggests tokenless when a key
         // comes up, so its description must say when, and the section must

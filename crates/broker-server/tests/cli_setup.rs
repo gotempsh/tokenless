@@ -110,6 +110,27 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     assert!(created);
     assert_eq!(bundle.rule_ids, vec![added.rule.id]);
 
+    // Without an API key, `tokenless run` mints with the signed-in session.
+    let launcher = ApiClient::new(
+        &url,
+        Some(Credentials::Session {
+            token: Zeroizing::new(session.token.clone()),
+            csrf_token: session.csrf_token.clone(),
+        }),
+    )
+    .unwrap();
+    let work = launcher.resolve_vault(Some("work")).await.unwrap();
+    assert_eq!(work, added.vault.id);
+    let request = MintRequest {
+        bundle: "code-review".into(),
+        ttl_secs: 300,
+        longest: false,
+        request_limit: Some(10),
+        labels: BTreeMap::new(),
+        renews: None,
+    };
+    let original = launcher.mint(&work, &request).await.unwrap();
+
     // A second service joins the same vault and bundle instead of creating them.
     let second = AddService {
         name: Some("github-read".into()),
@@ -129,6 +150,22 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     let (bundle, created) = again.bundle.as_ref().unwrap();
     assert!(!created);
     assert_eq!(bundle.rule_ids.len(), 2);
+
+    // Session discovery reflects the rule IDs at mint, even after the bundle changes.
+    let original_info = launcher.discover(&original.token).await.unwrap();
+    assert_eq!(original_info.services.len(), 1);
+    assert_eq!(original_info.services[0].rule_id, added.rule.id);
+    let fresh = launcher.mint(&work, &request).await.unwrap();
+    let fresh_info = launcher.discover(&fresh.token).await.unwrap();
+    assert_eq!(original_info.session.request_limit, Some(10));
+    assert_eq!(fresh_info.session.request_limit, Some(10));
+    assert_eq!(fresh_info.services.len(), 2);
+    for id in [added.rule.id, again.rule.id] {
+        assert!(fresh_info
+            .services
+            .iter()
+            .any(|row| row.enabled && row.rule_id == id));
+    }
 
     // The token is stored encrypted: it appears nowhere in the data
     // directory, database and write-ahead log included.
@@ -151,32 +188,6 @@ async fn the_first_admin_sets_up_a_service_and_a_proxy_from_the_terminal() {
     identity.save(&state).unwrap();
     assert!(state.exists());
 
-    // Without an API key, `tokenless run` mints with the signed-in session.
-    let launcher = ApiClient::new(
-        &url,
-        Some(Credentials::Session {
-            token: Zeroizing::new(session.token.clone()),
-            csrf_token: session.csrf_token.clone(),
-        }),
-    )
-    .unwrap();
-    let work = launcher.resolve_vault(Some("work")).await.unwrap();
-    assert_eq!(work, added.vault.id);
-    let minted = launcher
-        .mint(
-            &work,
-            &MintRequest {
-                bundle: "code-review".into(),
-                ttl_secs: 300,
-                longest: false,
-                request_limit: None,
-                labels: BTreeMap::new(),
-                renews: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(!minted.token.is_empty());
     assert!(ApiClient::new(&url, None)
         .unwrap()
         .resolve_vault(Some("work"))
@@ -431,17 +442,38 @@ async fn patch(url: &str, session: &account::SavedSession, path: &str, body: ser
     );
 }
 
-/// Waits for `path` to appear, for up to ten seconds.
-async fn appears(path: &std::path::Path) {
+/// Wait for the CLI to finish writing the instructions before simulating an editor.
+async fn handoff_form(path: &std::path::Path, last_line: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !path.exists() {
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(form) if form.ends_with(last_line) => return form,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "{} never appeared",
+            "incomplete handoff form at {}",
             path.display()
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+const SINGLE_FIELD_END: &str = "# reads it, deletes this file and stores it encrypted.\n";
+
+#[tokio::test]
+async fn handoff_form_waits_for_the_last_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("handoff");
+    std::fs::write(&path, "username=\n").unwrap();
+    let full_form = "username=\npassword=\n";
+    let (form, ()) = tokio::join!(handoff_form(&path, "\npassword=\n"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        std::fs::write(&path, full_form).unwrap();
+    });
+    assert_eq!(form, full_form);
 }
 
 async fn finish(child: std::process::Child) -> std::process::Output {
@@ -512,6 +544,9 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "generic-bearer",
         "--vault",
         "custom",
+        "--bundle",
+        "build-read",
+        "--read-only",
         "--host",
         "api.example.com",
         "--host",
@@ -607,6 +642,83 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         .map(ToString::to_string)
         .collect();
     assert_eq!(hosts, ["api.example.com", "uploads.example.com:8443"]);
+    let first_rule_id = rules[0].id;
+    let bundle = client
+        .bundles(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|bundle| bundle.name == "build-read")
+        .unwrap();
+    assert_eq!(bundle.rule_ids, [first_rule_id]);
+
+    // A multi-field service needs only one private handoff. Stand in for
+    // the person editing it; the CLI transcript must contain neither value.
+    let basic_path = cli.home.path().join("basic-handoff");
+    let basic = cli.spawn(&[
+        "service",
+        "add",
+        "generic-basic",
+        "--name",
+        "build",
+        "--vault",
+        "custom",
+        "--bundle",
+        "build-read",
+        "--read-only",
+        "--host",
+        "build.example.com",
+        "--secret-file",
+        basic_path.to_str().unwrap(),
+        "--wait",
+        "10s",
+        "--json",
+    ]);
+    let form = handoff_form(&basic_path, "\npassword=\n").await;
+    assert!(
+        form.contains("build.example.com")
+            && form.contains("username=")
+            && form.contains("password=")
+    );
+    let filled = form
+        .replace("username=\n", "username=fixture-basic-user\n")
+        .replace("password=\n", "password=fixture-basic-password\n");
+    std::fs::write(&basic_path, filled).unwrap();
+    let result = finish(basic).await;
+    assert!(result.status.success());
+    assert!(!basic_path.exists());
+    for stream in [&result.stdout, &result.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("fixture-basic-user") && !text.contains("fixture-basic-password"));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["service"], "build");
+    assert_eq!(report["bundle"], "build-read");
+    let rule = client
+        .rules(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "build")
+        .unwrap();
+    assert_eq!(report["rule"]["id"], rule.id.to_string());
+    let batch = client
+        .bundles(&custom.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|saved| saved.id == bundle.id)
+        .unwrap();
+    assert_eq!(batch.rule_ids.len(), 2);
+    assert!(batch.rule_ids.contains(&first_rule_id) && batch.rule_ids.contains(&rule.id));
+    assert_eq!(
+        report["rule"]["allow"]["hosts"],
+        serde_json::json!(["build.example.com"])
+    );
+    assert_eq!(
+        report["rule"]["allow"]["methods"],
+        serde_json::json!(["GET", "HEAD"])
+    );
 
     // --secret-file: the command creates the file, the person fills it in.
     const KEY: &str = "sk-binaryHandoffTestKey0123456789abcdef";
@@ -624,8 +736,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--json",
     ]);
     let file = cli.home.path().join(".tokenless/incoming/openai");
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     assert!(
         instructions.contains("Paste it below this line"),
         "{instructions}"
@@ -700,8 +811,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--wait",
         "1m",
     ]);
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, format!("{instructions}{KEY}\n")).unwrap();
     let out = finish(child).await;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -775,8 +885,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--wait",
         "1m",
     ]);
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, format!("{instructions}{KEY}\n")).unwrap();
     let out = finish(child).await;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -846,7 +955,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--secret-file",
     ]);
     let file = cli.home.path().join(".tokenless/incoming/anthropic");
-    appears(&file).await;
+    handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, "# half typed\nsk-ant-").unwrap();
     #[cfg(unix)]
     {

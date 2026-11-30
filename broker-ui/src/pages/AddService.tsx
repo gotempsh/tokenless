@@ -6,7 +6,7 @@
 // access bundles it joins (if any) and its credential, with a summary of what will be
 // created beside it. Started from the catalogue, a vault or a bundle.
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, Lock } from "lucide-react";
 import {
   get,
@@ -44,7 +44,7 @@ import {
   type AddServiceProgress,
   type CredentialBody,
 } from "../addService";
-import { latestTemplates } from "../catalog";
+import { distinctDestinations, latestTemplates, targetHosts } from "../catalog";
 import { useAction, useLoad } from "../hooks";
 import { backCrumbs, useBreadcrumbs } from "../breadcrumbs";
 import { cn } from "../lib/utils";
@@ -58,6 +58,7 @@ import {
   Mono,
   Panel,
   SelectField,
+  lines,
   Tags,
   type Choice,
 } from "../components/common";
@@ -67,6 +68,7 @@ import { NextSteps, TestResult } from "../components/ServiceTest";
 import { TemplateCatalog } from "../components/TemplateCatalog";
 import { Button } from "../components/ui/button-components";
 import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
 import { PageContainer, PageHeader } from "../components/ui/page-header";
 import { Skeleton } from "../components/ui/skeleton";
 
@@ -264,9 +266,12 @@ function ServicePage({
 }) {
   // Variables and new vaults are the instance's; services are the vault's.
   const isAdmin = isInstanceAdmin(user);
+  const [hostOverride, setHostOverride] = useState("");
   const [where, setWhere] = useState<Where>(() => initialWhere(ctx));
   const [result, setResult] = useState<AddServiceProgress | null>(null);
-  const progress = useRef<AddServiceProgress>({});
+  const [progress, setProgress] = useState<AddServiceProgress>({});
+  const savedHosts = progress.credential?.host_override;
+  const hosts = useMemo(() => distinctDestinations(savedHosts ?? lines(hostOverride)), [savedHosts, hostOverride]);
   const variables = useVariableKeys(isAdmin);
   const vaults = useLoad(() => get<Page<Vault>>("/vaults?page_size=100"), []);
   const chosenVault = where.vaultId && where.vaultId !== NEW_VAULT ? where.vaultId : "";
@@ -297,8 +302,8 @@ function ServicePage({
     () =>
       where.vaultId === NEW_VAULT
         ? []
-        : existing.data?.items.map((c) => c.name).filter((n) => n !== progress.current.credential?.name),
-    [existing.data, where.vaultId],
+        : existing.data?.items.map((c) => c.name).filter((n) => n !== progress.credential?.name),
+    [existing.data, where.vaultId, progress.credential],
   );
   const set = (patch: Partial<Where>) => setWhere((w) => ({ ...w, ...patch }));
 
@@ -381,6 +386,10 @@ function ServicePage({
               <Skeleton className="h-40 w-full" />
             ) : (
               <ServiceForm
+                hosts={hosts}
+                hostOverride={savedHosts?.join("\n") ?? hostOverride}
+                hostsSaved={savedHosts !== undefined}
+                onHostOverrideChange={setHostOverride}
                 template={template}
                 variables={variables.data ?? []}
                 isAdmin={canAddHere}
@@ -395,15 +404,13 @@ function ServicePage({
                 }}
                 onSubmit={async (body) => {
                   try {
-                    const done = await addService(planFor(where, loadedBundles, body), liveApi, progress.current);
-                    progress.current = done;
-                    return done;
+                    return await addService(planFor(where, loadedBundles, body), liveApi, progress);
                   } catch (e) {
-                    if (e instanceof AddServiceError) progress.current = e.progress;
+                    if (e instanceof AddServiceError) setProgress(e.progress);
                     throw e;
                   }
                 }}
-                onSaved={() => setResult(progress.current)}
+                onSaved={setResult}
               >
                 <div className="space-y-5 border-t pt-6">
                   <FormSection
@@ -476,6 +483,7 @@ function ServicePage({
         </div>
         <aside className="lg:sticky lg:top-20 lg:self-start">
           <Summary
+            hosts={template.host_override.required ? hosts : targetHosts(template, hosts)}
             template={template}
             vaultName={vaultName}
             newVault={where.vaultId === NEW_VAULT}
@@ -615,12 +623,14 @@ function SummaryRow({ label, children }: { label: string; children: ReactNode })
 }
 
 function Summary({
+  hosts,
   template,
   vaultName,
   newVault,
   access,
   bundles,
 }: {
+  hosts: string[];
   template: ServiceTemplate;
   vaultName: string | undefined;
   newVault: boolean;
@@ -628,6 +638,8 @@ function Summary({
   /** The bundles it will join; a new one may not be named yet. */
   bundles: { name: string; isNew: boolean }[];
 }) {
+  const previewLimit = 8;
+  const [showAllHosts, setShowAllHosts] = useState(false);
   const named = bundles.filter((b) => b.name !== "");
   const pending = <span className="text-muted-foreground">not chosen yet</span>;
   return (
@@ -650,7 +662,19 @@ function Summary({
         <SummaryRow label="Rule">
           {access === "read_only" ? `${READ_ONLY_METHODS.join(" and ")} only` : "Full access"}
           <div className="mt-1">
-            {template.hosts.length ? <Tags values={template.hosts} /> : <span className="text-muted-foreground">the host you enter</span>}
+            {hosts.length ? <Tags values={hosts.slice(0, previewLimit)} /> : <span className="text-muted-foreground">choose destination hosts</span>}
+            {hosts.length > previewLimit && (
+              <div className="mt-2 space-y-1">
+                <button type="button" className="text-sm underline" aria-expanded={showAllHosts}
+                  onClick={() => setShowAllHosts(!showAllHosts)}>
+                  {showAllHosts ? "Hide" : "View"} all {hosts.length} destinations
+                </button>
+                {showAllHosts && (
+                  <Textarea aria-label="All destination hosts" readOnly rows={6}
+                    className="max-h-48 overflow-y-auto font-mono" value={hosts.join("\n")} />
+                )}
+              </div>
+            )}
           </div>
         </SummaryRow>
         <SummaryRow label={bundles.length > 1 ? "Access bundles" : "Access bundle"}>

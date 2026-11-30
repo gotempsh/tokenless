@@ -7,13 +7,14 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import { ApiError, get, type CredentialField, type CustomHeader, type Page, type ServiceTemplate, type Variable } from "../api";
-import { freeName, nameTaken, type CredentialBody } from "../addService";
+import { freeName, nameTaken, type AddServiceProgress, type CredentialBody } from "../addService";
 import { useAction, useLoad } from "../hooks";
 import { cn } from "../lib/utils";
-import { DialogActions, ErrorBanner, Field, lines, Mono, SelectField, Tags } from "./common";
+import { DialogActions, ErrorBanner, Field, Mono, SelectField, Tags } from "./common";
 import { ServiceLogo } from "./ServiceLogo";
 import { CustomHeadersEditor } from "./VariableInput";
 import { Button } from "./ui/button-components";
+import { Textarea } from "./ui/textarea";
 import { Input } from "./ui/input";
 
 /** Variable keys the caller may reference; empty (not an error) for non-admins. */
@@ -154,6 +155,10 @@ export function SecretFieldInput({
 export function ServiceForm({
   template,
   variables,
+  hostOverride,
+  onHostOverrideChange,
+  hosts,
+  hostsSaved,
   isAdmin,
   onBack,
   onSubmit,
@@ -168,11 +173,14 @@ export function ServiceForm({
 }: {
   template: ServiceTemplate;
   variables: string[];
+  hostOverride: string;
+  onHostOverrideChange: (text: string) => void;
+  hosts: string[];
+  hostsSaved: boolean;
   isAdmin: boolean;
   onBack: () => void;
-  /** Stores the service; resolves with anything truthy on success. */
-  onSubmit: (body: CredentialBody) => Promise<unknown>;
-  onSaved: () => void;
+  onSubmit: (body: CredentialBody) => Promise<AddServiceProgress>;
+  onSaved: (progress: AddServiceProgress) => void;
   submitLabel?: string;
   backLabel?: string;
   /** Why the form cannot be submitted yet, shown next to the button. */
@@ -194,7 +202,6 @@ export function ServiceForm({
     if (!nameEdited && takenNames) setName(freeName(template.name, takenNames));
   }, [nameEdited, takenNames, template.name]);
   const duplicate = takenNames !== undefined && nameTaken(name, takenNames);
-  const [hostOverride, setHostOverride] = useState("");
   const [secrets, setSecrets] = useState(() =>
     initialSecrets(template.credential_fields, variables, template.suggested_variable),
   );
@@ -206,29 +213,41 @@ export function ServiceForm({
   const action = useAction();
   const missingVariable = Object.values(secrets).some((s) => s.mode === "variable" && !s.variable);
 
+  const missingHosts = hosts.length === 0 && (hostRequired || hostOverride.trim() !== "");
+  // The broker accepts a base URL and ignores its path. Do not let a URL
+  // that looks path-scoped silently grant the credential to the whole host.
+  const hasUrlPath = hosts.some((host) => host.startsWith("https://") && /[/?#]/.test(host.slice(8).replace(/\/$/, "")));
+  const hostProblem = hasUrlPath ? "Enter a host without a path, query or fragment." :
+    missingHosts && hostOverride.length > 0 ? "Enter at least one destination host." : undefined;
+
   const hostField = (required: boolean) => (
     <Field
       label={
         <>
-          {template.host_override.label ?? "Base URL"}
+          {template.host_override.label || "Destination hosts"}
           {!required && <span className="font-normal text-muted-foreground"> (optional)</span>}
         </>
       }
       htmlFor="svc-host"
+      error={hostProblem}
+      errorId="svc-host-error"
       hint={
-        isAdmin
+        hostsSaved ? "These destinations are already saved with the credential." : isAdmin
           ? required
-            ? "Where the service runs. Admin only, and audited."
-            : "Replaces the template's hosts, for a self-hosted or regional endpoint. Admin only, and audited."
+            ? "One host per line, or separated by commas. Each destination can receive this credential."
+            : "One host per line, or separated by commas. These destinations replace the template hosts and can receive this credential."
           : "Only the vault's admins can set the host."
       }
     >
-      <Input
+      <Textarea
+        rows={2}
         id="svc-host"
-        placeholder="https://api.internal.example:8443"
+        aria-invalid={hostProblem ? true : undefined}
+        aria-describedby={hostProblem ? "svc-host-error" : undefined}
+        placeholder={"api.example.com\nuploads.example.com:8443"}
         value={hostOverride}
-        onChange={(e) => setHostOverride(e.target.value)}
-        disabled={!isAdmin}
+        onChange={(e) => onHostOverrideChange(e.target.value)}
+        disabled={hostsSaved || action.busy || !isAdmin}
         required={required && isAdmin}
       />
     </Field>
@@ -236,12 +255,13 @@ export function ServiceForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (missingHosts || hostProblem) return;
     const saved = await action.run(() =>
       onSubmit({
         name,
         template_id: template.id,
         template_version: template.version,
-        host_override: lines(hostOverride),
+        host_override: hosts,
         fields: secretValues(secrets),
         custom_headers: headers,
       }),
@@ -249,7 +269,7 @@ export function ServiceForm({
     if (saved) {
       // Clear typed secrets from memory as soon as they are stored.
       setSecrets(initialSecrets(template.credential_fields, [], null));
-      onSaved();
+      onSaved(saved);
     }
   };
 
@@ -309,8 +329,11 @@ export function ServiceForm({
           className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
         >
           <ChevronRight className={cn("size-4 transition-transform", advanced && "rotate-90")} />
-          {hostOptional ? "Custom endpoint and headers" : "Custom headers"}
+          {hostOptional ? "Custom hosts and headers" : "Custom headers"}
         </button>
+        {hostOptional && !advanced && hostProblem && (
+          <p role="alert" className="mt-1 text-sm text-destructive">{hostProblem}</p>
+        )}
         {advanced && (
           <div className="mt-4 space-y-4 border-l pl-4">
             {hostOptional && hostField(false)}
@@ -338,7 +361,7 @@ export function ServiceForm({
         <Button type="button" variant="outline" onClick={onBack}>
           {backLabel}
         </Button>
-        <Button type="submit" disabled={action.busy || missingVariable || duplicate || !isAdmin || blocked !== null}>
+        <Button type="submit" disabled={action.busy || missingHosts || Boolean(hostProblem) || missingVariable || duplicate || !isAdmin || blocked !== null}>
           {submitLabel}
         </Button>
       </DialogActions>
