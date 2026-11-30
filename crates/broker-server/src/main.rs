@@ -3167,6 +3167,38 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_login_examples_select_the_same_remote_broker_for_both_login_methods() {
+        let (_, onboarding) = skill::SKILL_MD
+            .split_once("## Add a service for the user")
+            .unwrap();
+        let (onboarding, _) = onboarding.split_once("\n## ").unwrap();
+        let broker = "https://broker.example.com";
+        let examples = onboarding
+            .replace("<broker-url>", broker)
+            .replace("<provider-slug>", "team-sso");
+        let mut methods = Vec::new();
+        for (command, _) in suggested_commands(&examples) {
+            if command.starts_with("tokenless login ") {
+                let cli = Cli::try_parse_from(command.split_whitespace()).unwrap();
+                let Command::Login {
+                    server,
+                    sso,
+                    manage,
+                    ..
+                } = cli.command
+                else {
+                    panic!("expected a login command");
+                };
+                assert!(manage);
+                assert_eq!(server, broker);
+                methods.push(sso);
+            }
+        }
+        methods.sort();
+        assert_eq!(methods, [None, Some("team-sso".into())]);
+    }
+
+    #[test]
     fn the_skill_keeps_keys_and_identities_out_of_the_project() {
         // The skill's setup runs in the user's project, where `./data` and
         // `./node.json` (the root key, the proxy's private keys) would sit

@@ -32,10 +32,15 @@ only needed to use it afterward. This workflow also applies when another
 service in the same vault already works.
 
 1. Run `tokenless status --json`. Use the requested broker, vault and
-   bundle. Inspect `tokenless vault list --json`, then
+   bundle. If the broker was selected with `--server`, pass its URL to each
+   broker command in this workflow. Inspect `tokenless vault list --json`, then
    `tokenless service list --vault <vault> --json` and
    `tokenless bundle list --vault <vault> --json`.
    For an existing service, the lists identify its credential and bundle.
+   Check the service row’s `expires_at` against the current time before reuse.
+   At or after that timestamp, report the credential as expired and needing
+   rotation. Skip reuse for that service until its credential is renewed.
+   A null expiry means no configured deadline.
    To verify access on CLIs with `api request`, read the bundle with
    `tokenless api request GET /bundles/<bundle-id>`, then read its rules
    with `tokenless api request GET /rules/<rule-id>`. Inspect every enabled
@@ -49,9 +54,10 @@ service in the same vault already works.
    On older CLIs, inspect the bundle and its rules in the console or report
    the scope as unverified. Reuse an existing credential without collecting
    its secret. Report any scope mismatch before changing access. If the
-   management login is missing or stale, have the user sign in privately:
-   `tokenless login --manage --sso <provider-slug>` for SSO, or
-   `tokenless login --manage` for a local password. Keep the same broker.
+   management login is missing or stale, give the user `tokenless login --manage --server <broker-url> --sso <provider-slug>`
+   for SSO or `tokenless login --manage --server <broker-url>` for a local
+   password. Fill in the selected broker URL and configured provider in the
+   command they run in their terminal.
    A permission denial requires the appropriate vault role.
 2. Run `tokenless service templates <service-or-variable> --json`. Match
    the authentication scheme and inspect `fields`, `hosts` and

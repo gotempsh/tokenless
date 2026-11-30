@@ -1061,6 +1061,8 @@ mod tests {
     fn the_skill_checks_bundle_rules_before_reusing_a_service() {
         let instructions = SKILL_MD.split_whitespace().collect::<Vec<_>>().join(" ");
         for requirement in [
+            "`expires_at` against the current time before reuse",
+            "At or after that timestamp, report the credential as expired",
             "GET /bundles/<bundle-id>",
             "GET /rules/<rule-id>",
             "Inspect every enabled rule for that credential ID",

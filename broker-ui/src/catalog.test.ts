@@ -123,3 +123,11 @@ test("a leading plus on a valid port identifies the same destination", () => {
     "[::1]:+8443", "[::1]:8443", "api.example.com:+0", "api.example.com:+65536",
   ])).toEqual(["api.example.com", "[::1]:8443", "api.example.com:+0", "api.example.com:+65536"]);
 });
+
+test("HTTPS authority padding is ignored without dropping invalid paths or internal spaces", () => {
+  expect(distinctDestinations([
+    "api.example.com", "https:// api.example.com/", "https://\tAPI.EXAMPLE.COM:+443 /",
+    "https:// api.example.com:8443 /", "api.example.com:8443",
+    "https:// api.example.com/team", "https://api. example.com/",
+  ])).toEqual(["api.example.com", "api.example.com:8443", "https:// api.example.com/team", "https://api. example.com/"]);
+});
