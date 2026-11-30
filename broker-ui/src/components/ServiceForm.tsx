@@ -7,7 +7,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import { ApiError, get, type CredentialField, type CustomHeader, type Page, type ServiceTemplate, type Variable } from "../api";
-import { freeName, nameTaken, type CredentialBody } from "../addService";
+import { freeName, nameTaken, type AddServiceProgress, type CredentialBody } from "../addService";
 import { useAction, useLoad } from "../hooks";
 import { cn } from "../lib/utils";
 import { DialogActions, ErrorBanner, Field, Mono, SelectField, Tags } from "./common";
@@ -158,6 +158,7 @@ export function ServiceForm({
   hostOverride,
   onHostOverrideChange,
   hosts,
+  hostsSaved,
   isAdmin,
   onBack,
   onSubmit,
@@ -175,11 +176,11 @@ export function ServiceForm({
   hostOverride: string;
   onHostOverrideChange: (text: string) => void;
   hosts: string[];
+  hostsSaved: boolean;
   isAdmin: boolean;
   onBack: () => void;
-  /** Stores the service; resolves with anything truthy on success. */
-  onSubmit: (body: CredentialBody) => Promise<unknown>;
-  onSaved: () => void;
+  onSubmit: (body: CredentialBody) => Promise<AddServiceProgress>;
+  onSaved: (progress: AddServiceProgress) => void;
   submitLabel?: string;
   backLabel?: string;
   /** Why the form cannot be submitted yet, shown next to the button. */
@@ -230,7 +231,7 @@ export function ServiceForm({
       htmlFor="svc-host"
       error={hostProblem}
       hint={
-        isAdmin
+        hostsSaved ? "These destinations are already saved with the credential." : isAdmin
           ? required
             ? "One host per line, or separated by commas. Each destination can receive this credential."
             : "One host per line, or separated by commas. These destinations replace the template hosts and can receive this credential."
@@ -243,7 +244,7 @@ export function ServiceForm({
         placeholder={"api.example.com\nuploads.example.com:8443"}
         value={hostOverride}
         onChange={(e) => onHostOverrideChange(e.target.value)}
-        disabled={!isAdmin}
+        disabled={hostsSaved || action.busy || !isAdmin}
         required={required && isAdmin}
       />
     </Field>
@@ -265,7 +266,7 @@ export function ServiceForm({
     if (saved) {
       // Clear typed secrets from memory as soon as they are stored.
       setSecrets(initialSecrets(template.credential_fields, [], null));
-      onSaved();
+      onSaved(saved);
     }
   };
 
@@ -327,6 +328,9 @@ export function ServiceForm({
           <ChevronRight className={cn("size-4 transition-transform", advanced && "rotate-90")} />
           {hostOptional ? "Custom hosts and headers" : "Custom headers"}
         </button>
+        {hostOptional && !advanced && hostProblem && (
+          <p role="alert" className="mt-1 text-sm text-destructive">{hostProblem}</p>
+        )}
         {advanced && (
           <div className="mt-4 space-y-4 border-l pl-4">
             {hostOptional && hostField(false)}

@@ -6,7 +6,7 @@
 // access bundles it joins (if any) and its credential, with a summary of what will be
 // created beside it. Started from the catalogue, a vault or a bundle.
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, Lock } from "lucide-react";
 import {
   get,
@@ -266,10 +266,11 @@ function ServicePage({
   // Variables and new vaults are the instance's; services are the vault's.
   const isAdmin = isInstanceAdmin(user);
   const [hostOverride, setHostOverride] = useState("");
-  const hosts = [...new Set(lines(hostOverride))];
   const [where, setWhere] = useState<Where>(() => initialWhere(ctx));
   const [result, setResult] = useState<AddServiceProgress | null>(null);
-  const progress = useRef<AddServiceProgress>({});
+  const [progress, setProgress] = useState<AddServiceProgress>({});
+  const savedHosts = progress.credential?.host_override;
+  const hosts = savedHosts ?? [...new Set(lines(hostOverride))];
   const variables = useVariableKeys(isAdmin);
   const vaults = useLoad(() => get<Page<Vault>>("/vaults?page_size=100"), []);
   const chosenVault = where.vaultId && where.vaultId !== NEW_VAULT ? where.vaultId : "";
@@ -300,8 +301,8 @@ function ServicePage({
     () =>
       where.vaultId === NEW_VAULT
         ? []
-        : existing.data?.items.map((c) => c.name).filter((n) => n !== progress.current.credential?.name),
-    [existing.data, where.vaultId],
+        : existing.data?.items.map((c) => c.name).filter((n) => n !== progress.credential?.name),
+    [existing.data, where.vaultId, progress.credential],
   );
   const set = (patch: Partial<Where>) => setWhere((w) => ({ ...w, ...patch }));
 
@@ -385,7 +386,8 @@ function ServicePage({
             ) : (
               <ServiceForm
                 hosts={hosts}
-                hostOverride={hostOverride}
+                hostOverride={savedHosts?.join("\n") ?? hostOverride}
+                hostsSaved={savedHosts !== undefined}
                 onHostOverrideChange={setHostOverride}
                 template={template}
                 variables={variables.data ?? []}
@@ -401,15 +403,13 @@ function ServicePage({
                 }}
                 onSubmit={async (body) => {
                   try {
-                    const done = await addService(planFor(where, loadedBundles, body), liveApi, progress.current);
-                    progress.current = done;
-                    return done;
+                    return await addService(planFor(where, loadedBundles, body), liveApi, progress);
                   } catch (e) {
-                    if (e instanceof AddServiceError) progress.current = e.progress;
+                    if (e instanceof AddServiceError) setProgress(e.progress);
                     throw e;
                   }
                 }}
-                onSaved={() => setResult(progress.current)}
+                onSaved={setResult}
               >
                 <div className="space-y-5 border-t pt-6">
                   <FormSection

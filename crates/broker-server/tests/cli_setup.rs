@@ -431,17 +431,38 @@ async fn patch(url: &str, session: &account::SavedSession, path: &str, body: ser
     );
 }
 
-/// Waits for `path` to appear, for up to ten seconds.
-async fn appears(path: &std::path::Path) {
+/// Wait for the CLI to finish writing the instructions before simulating an editor.
+async fn handoff_form(path: &std::path::Path, last_line: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !path.exists() {
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(form) if form.ends_with(last_line) => return form,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "{} never appeared",
+            "incomplete handoff form at {}",
             path.display()
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+const SINGLE_FIELD_END: &str = "# reads it, deletes this file and stores it encrypted.\n";
+
+#[tokio::test]
+async fn handoff_form_waits_for_the_last_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("handoff");
+    std::fs::write(&path, "username=\n").unwrap();
+    let full_form = "username=\npassword=\n";
+    let (form, ()) = tokio::join!(handoff_form(&path, "\npassword=\n"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        std::fs::write(&path, full_form).unwrap();
+    });
+    assert_eq!(form, full_form);
 }
 
 async fn finish(child: std::process::Child) -> std::process::Output {
@@ -630,8 +651,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "10s",
         "--json",
     ]);
-    appears(&basic_path).await;
-    let form = std::fs::read_to_string(&basic_path).unwrap();
+    let form = handoff_form(&basic_path, "\npassword=\n").await;
     assert!(
         form.contains("build.example.com")
             && form.contains("username=")
@@ -668,8 +688,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--json",
     ]);
     let file = cli.home.path().join(".tokenless/incoming/openai");
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     assert!(
         instructions.contains("Paste it below this line"),
         "{instructions}"
@@ -744,8 +763,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--wait",
         "1m",
     ]);
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, format!("{instructions}{KEY}\n")).unwrap();
     let out = finish(child).await;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -819,8 +837,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--wait",
         "1m",
     ]);
-    appears(&file).await;
-    let instructions = std::fs::read_to_string(&file).unwrap();
+    let instructions = handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, format!("{instructions}{KEY}\n")).unwrap();
     let out = finish(child).await;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -890,7 +907,7 @@ async fn service_add_takes_the_secret_from_a_file_or_the_console_never_from_the_
         "--secret-file",
     ]);
     let file = cli.home.path().join(".tokenless/incoming/anthropic");
-    appears(&file).await;
+    handoff_form(&file, SINGLE_FIELD_END).await;
     std::fs::write(&file, "# half typed\nsk-ant-").unwrap();
     #[cfg(unix)]
     {

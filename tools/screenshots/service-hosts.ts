@@ -16,7 +16,13 @@ try {
     allow: { paths: ["/*"], methods: ["*"] }, credential_fields: [{ name: "key", label: "Key", required: true }],
     injection: { method: "bearer", field: "key" },
   };
-  await page.route(origin + "/**", route => {
+  const destinations = ["api.example.com", "uploads.example.com:8443"];
+  const bundle = { id: "b", name: "Readers", rule_ids: [] };
+  let credentialPosts = 0;
+  let rulePosts = 0;
+  let releaseRule!: () => void;
+  const pendingRule = new Promise<void>(resolve => { releaseRule = resolve; });
+  await page.route(origin + "/**", async route => {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith("/api/v1/")) return route.fulfill({
       path: join(import.meta.dir, "../../broker-ui/dist", path === "/" ? "index.html" : path),
@@ -26,18 +32,42 @@ try {
       vaults: [{ vault_id: "v", role: "admin" }],
     } });
     if (path.endsWith("/templates")) return route.fulfill({ json: [{ template, status: "approved" }] });
-    if (path.endsWith("/credentials") && route.request().method() === "POST")
-      return route.fulfill({ status: 503, body: "fixture stops at the credential request" });
-    const items = path.endsWith("/vaults") ? [{ id: "v", name: "Work" }] : [];
+    if (path.endsWith("/credentials") && route.request().method() === "POST") {
+      credentialPosts++;
+      const body = route.request().postDataJSON();
+      assert.deepEqual(body.host_override, destinations);
+      return route.fulfill({ status: 201, json: { id: "c", name: body.name, host_override: body.host_override } });
+    }
+    if (path.endsWith("/rules") && route.request().method() === "POST") {
+      assert.equal(route.request().postDataJSON().credential_id, "c");
+      if (++rulePosts === 1) {
+        await pendingRule;
+        return route.fulfill({ status: 503, body: "fixture rule failure" });
+      }
+      return route.fulfill({ status: 201, json: { id: "r", name: "Example", allow: { hosts: destinations } } });
+    }
+    if (path.endsWith("/bundles/b")) {
+      if (route.request().method() === "PATCH") {
+        const { rule_ids } = route.request().postDataJSON();
+        assert.deepEqual(rule_ids, ["r"]);
+        return route.fulfill({ json: { ...bundle, rule_ids } });
+      }
+      return route.fulfill({ json: bundle });
+    }
+    const items = path.endsWith("/vaults") ? [{ id: "v", name: "Work" }] : path.endsWith("/bundles") ? [bundle] : [];
     return route.fulfill({ json: { items, total: items.length, page: 1, page_size: 100 } });
   });
-  await page.goto(origin + "/#/add-service/example?vault=v");
+  await page.goto(origin + "/#/add-service/example?vault=v&bundle=b");
   const advanced = page.getByRole("button", { name: "Custom hosts and headers" });
   await advanced.click();
   const input = page.getByLabel("Destination hosts");
-  const save = page.getByRole("button", { name: "Add service", exact: true });
+  const save = page.getByRole("button", { name: "Add to Readers", exact: true });
   await input.fill(",");
   assert(await save.isDisabled());
+  await advanced.click();
+  assert(await page.getByText("Enter at least one destination host.").isVisible());
+  assert(await save.isDisabled());
+  await advanced.click();
   await input.fill("https://api.example.com/only-here");
   assert(await save.isDisabled());
   await input.fill("api.example.com, uploads.example.com:8443\napi.example.com");
@@ -47,10 +77,23 @@ try {
   assert(await summary.getByText("uploads.example.com:8443").isVisible());
   assert.equal(await summary.getByText("default.example.com").count(), 0);
   await page.locator("#secret-key").fill("fixture");
-  const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/credentials"));
+  await advanced.click();
+  const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/rules"));
   await save.click();
-  assert.deepEqual((await request).postDataJSON().host_override, ["api.example.com", "uploads.example.com:8443"]);
-  console.log("Multi-host entry, preview and submission passed.");
+  await request;
+  assert(await input.isDisabled());
+  releaseRule();
+  await page.getByText(/creating its rule failed/).waitFor();
+  assert(await input.isDisabled());
+  assert.equal(await input.inputValue(), destinations.join("\n"));
+  for (const host of destinations) assert(await summary.getByText(host, { exact: true }).isVisible());
+  const joined = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().endsWith("/bundles/b"));
+  await save.click();
+  await joined;
+  await page.getByText("Example is ready").waitFor();
+  assert.equal(credentialPosts, 1);
+  assert.equal(rulePosts, 2);
+  console.log("Multi-host validation, saved destinations and bundle retry passed.");
 } finally {
   await browser.close();
 }
