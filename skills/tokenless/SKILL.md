@@ -101,12 +101,24 @@ service in the same vault already works.
    (GET and HEAD for HTTP read-only access). Report this as configured for
    newly minted bundle sessions. Each session keeps the rule IDs it had at mint.
    For a running workload, run `tokenless session info --json` inside that
-   workload. For each matching enabled rule, compare the current time with
+   workload. The session port caches this listing. It can still show a revoked
+   session, including a supplied token, and even fresh broker discovery omits
+   the remaining request budget. Use the listing to check grants. For each
+   matching enabled rule, compare the current time with
    `grant_expires_at`. At or after that deadline, exclude the rule and repeat
    rule selection among the session’s remaining grants as in step 1. A broader
    rule or another credential may now win. If you cannot establish a matching
    grant’s deadline for the current session from discovery or its mint record,
    report effective access for that request as unverified.
+
+   To report live access, use the outcome of an authorized request through
+   that workload’s proxy for the requested operation. A success confirms that
+   request at that time and may spend the last available request. A proxy
+   rejection for revocation means the session is unusable. A proxy 429 for
+   an exhausted request limit means the grant exists but the workload has
+   no requests left. Without a live outcome, report the configured grant and
+   leave workload access unverified. Avoid spending a limited request just
+   to check access without the user’s authorization.
 
    If a new rule is missing and the launcher renews automatically, recheck
    after its next renewal. Use the original launch configuration for any
@@ -138,8 +150,8 @@ tokenless session info --json   # for scripts
 ```
 
 For each service it lists the hosts and the allowed methods and paths. Check
-the grant deadline and rule selection as described in the onboarding steps
-before relying on a listed rule.
+the grant deadline and rule selection as described in the onboarding steps.
+A listed rule alone cannot establish live access.
 Most services stop there. A service lists placeholders only when an admin
 added some to it:
 

@@ -1087,6 +1087,9 @@ mod tests {
             .join(" ");
         for step in [
             "configured for newly minted bundle sessions",
+            "It can still show a revoked session",
+            "fresh broker discovery omits the remaining request budget",
+            "Without a live outcome, report the configured grant and leave workload access unverified",
             "run `tokenless session info --json` inside that workload",
             "compare the current time with `grant_expires_at`",
             "exclude the rule and repeat rule selection",
