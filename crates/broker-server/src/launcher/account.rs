@@ -239,6 +239,19 @@ fn keychain_unavailable(e: &keyring::Error) -> bool {
     )
 }
 
+// If the keychain goes offline after the availability probe, continue with
+// the separately locked file store. Other errors still belong to this entry.
+fn keychain_removal(
+    key: &str,
+    result: Result<bool, keyring::Error>,
+) -> Result<bool, LauncherError> {
+    match result {
+        Ok(removed) => Ok(removed),
+        Err(e) if keychain_unavailable(&e) => Ok(false),
+        Err(e) => Err(keychain("removing", key, e)),
+    }
+}
+
 fn keychain(operation: &'static str, server: &str, e: keyring::Error) -> LauncherError {
     LauncherError::Keychain {
         operation,
@@ -514,7 +527,7 @@ impl SessionStore {
             Ok(true) => {
                 let _lock = keychain_write_lock()?;
                 if expected.is_none() || Keychain.load(key)?.is_some_and(|s| matches(&s)) {
-                    removed = Keychain::remove(key).map_err(|e| keychain("removing", key, e))?;
+                    removed = keychain_removal(key, Keychain::remove(key))?;
                 }
             }
             Ok(false) => {}
@@ -1688,6 +1701,14 @@ pub fn default_control_url(server: &str) -> Result<String, LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_keychain_during_removal_allows_file_cleanup() {
+        let unavailable =
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("offline")));
+        assert!(!keychain_removal("broker", Err(unavailable)).unwrap());
+        assert!(keychain_removal("broker", Err(keyring::Error::BadEncoding(vec![0xff]))).is_err());
+    }
 
     #[test]
     fn damaged_keychain_entries_can_be_replaced_and_removed() {
