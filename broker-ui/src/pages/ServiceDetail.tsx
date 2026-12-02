@@ -47,7 +47,7 @@ import {
 } from "../components/common";
 import { ServiceLogo } from "../components/ServiceLogo";
 import { TestResult } from "../components/ServiceTest";
-import { editChangesTest, serviceHref, shownTest as testToShow } from "../serviceTest";
+import { editChangesTest, serviceHref, shownTest as testToShow, untestableReason } from "../serviceTest";
 import { DetailLayout, Fact, FactList } from "../components/layout";
 import {
   EMPTY_SECRET,
@@ -160,10 +160,11 @@ export function ServiceDetail({ vaultId, credentialId, user }: { vaultId: string
     cred.reload();
   };
 
-  // The server answers for a service with no test request too ("not tested"),
-  // so the button is there for every service an admin may change.
-  const canTest = isAdmin;
-  const testReason = isAdmin ? undefined : ADMIN_ONLY;
+  // A template without a test request can never be tested: say so on the
+  // button rather than let it run and answer "can't be tested".
+  const untestable = untestableReason(template);
+  const canTest = isAdmin && !untestable;
+  const testReason = !isAdmin ? ADMIN_ONLY : untestable;
   // A fresh result, else the last one kept with the service, unless it
   // came with the metadata from before an edit made here.
   const shownTest = testToShow(result, c, staleRevision);

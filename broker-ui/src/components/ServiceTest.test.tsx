@@ -51,9 +51,18 @@ describe("TestResult", () => {
 
   test("no test request is said plainly, never as a pass, with nothing to retry", () => {
     const html = render(result("no_probe"));
-    expect(html).toContain("Not tested");
+    expect(html).toContain("Can&#x27;t be tested");
     expect(html).not.toContain("accepted");
     expect(html).not.toContain("Test again");
+  });
+
+  test("a result that sent nothing never says when it was tested", () => {
+    const at = (t: CredentialTest) =>
+      renderToStaticMarkup(<TestResult test={t} serviceHref={href} showWhen />);
+    for (const outcome of ["no_probe", "unavailable", "rate_limited"] as const) {
+      expect(at(result(outcome))).not.toContain("Tested");
+    }
+    expect(at(result("rejected", 401))).toContain("Tested");
   });
 
   test("the response body or a secret has no place to show", () => {

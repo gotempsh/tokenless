@@ -7,7 +7,7 @@
 
 import { CheckCircle2, Circle, CircleHelp, FlaskConical, Info } from "lucide-react";
 import type { CredentialTest } from "../api";
-import { testAdvice, testFix, testTitle, testTone, type Step } from "../serviceTest";
+import { testAdvice, testFix, testRan, testTitle, testTone, type Step } from "../serviceTest";
 import { cn } from "../lib/utils";
 import { CopyButton, Relative } from "./common";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
@@ -32,7 +32,8 @@ export function TestResult({
   /** Offered when testing again could change the answer. */
   onRetest?: () => void;
   busy?: boolean;
-  /** Say when it ran, for a result kept from earlier. */
+  /** Say when it ran, for a result kept from earlier. Never for one that
+   *  sent nothing: "not tested" then "tested just now" contradicts itself. */
   showWhen?: boolean;
 }) {
   const tone = testTone(test);
@@ -46,7 +47,7 @@ export function TestResult({
       <AlertDescription className="space-y-2">
         <p>
           {testAdvice(test)}
-          {showWhen && (
+          {showWhen && testRan(test) && (
             <span className="text-muted-foreground">
               {" "}
               Tested <Relative at={test.tested_at} />.

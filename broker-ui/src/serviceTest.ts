@@ -33,7 +33,7 @@ export function testTitle(test: CredentialTest): string {
     case "timed_out":
       return `${host(test)} didn't answer in time`;
     case "no_probe":
-      return "Not tested";
+      return "Can't be tested";
     case "unavailable":
       return "Tests are off on this server";
     case "rate_limited":
@@ -57,9 +57,12 @@ export function testAdvice(test: CredentialTest): string {
       return test.detail;
     case "blocked":
       return "Its address is private. Allow the range under Settings → Private addresses, then test again.";
-    case "no_probe":
+    case "no_probe": {
       // The server says why: none defined, or one it may not send.
-      return sentence(test.detail.replace(/^not tested:\s*/i, "")) ?? NO_PROBE;
+      const why = test.detail.replace(/^not tested:\s*/i, "");
+      if (/^no test request defined\b/i.test(why)) return NO_PROBE;
+      return sentence(why) ?? NO_PROBE;
+    }
     case "unavailable":
       return "This server makes no outbound test requests.";
     case "rate_limited":
@@ -77,6 +80,16 @@ function sentence(text: string): string | null {
   if (!t) return null;
   const s = t.charAt(0).toUpperCase() + t.slice(1);
   return /[.!?]$/.test(s) ? s : `${s}.`;
+}
+
+/** Whether a request was sent: "tested just now" is false otherwise. */
+export function testRan(test: CredentialTest): boolean {
+  return !(test.outcome === "no_probe" || test.outcome === "unavailable" || test.outcome === "rate_limited");
+}
+
+/** Why a service can't be tested before anyone presses Test, if that is known. */
+export function untestableReason(template: { validation?: unknown } | undefined): string | undefined {
+  return template && !template.validation ? NO_PROBE : undefined;
 }
 
 export function testTone(test: CredentialTest): TestTone {
