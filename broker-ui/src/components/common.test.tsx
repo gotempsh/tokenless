@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { opensRow, Relative, Status } from "./common";
+import { Field, opensRow, Relative, Status } from "./common";
 
 // A minimal element tree: `closest` matches by tag or role, like the DOM.
 interface Node {
@@ -68,5 +68,18 @@ describe("Status", () => {
       </Status>,
     );
     expect(html).toMatch(/<span>tripped <time /);
+  });
+});
+
+describe("Field", () => {
+  test("a control beside the label stays out of the label, so it is not part of the field's name", () => {
+    const html = renderToStaticMarkup(
+      <Field label="Expires" labelAction={<button type="button">Pick a date instead</button>} htmlFor="x">
+        <input id="x" />
+      </Field>,
+    );
+    const label = html.match(/<label[^>]*>(.*?)<\/label>/)?.[1] ?? "";
+    expect(label).toBe("Expires");
+    expect(html).toContain("Pick a date instead</button>");
   });
 });

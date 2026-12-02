@@ -47,7 +47,7 @@ import {
 } from "../components/common";
 import { ServiceLogo } from "../components/ServiceLogo";
 import { TestResult } from "../components/ServiceTest";
-import { editChangesTest, serviceHref, shownTest as testToShow } from "../serviceTest";
+import { editChangesTest, serviceHref, shownTest as testToShow, testOrUntestable, untestableReason } from "../serviceTest";
 import { DetailLayout, Fact, FactList } from "../components/layout";
 import {
   EMPTY_SECRET,
@@ -67,7 +67,7 @@ import { Skeleton } from "../components/ui/skeleton";
 import { useActorNames } from "./Audit";
 import { RequestLog } from "./RequestLog";
 import { SecretSummary, templateOf } from "./Services";
-import { expiryToSend, secretExpired } from "../secretExpiry";
+import { expiryInDays, expiryShown, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "../secretExpiry";
 
 type Editing = "secret" | "headers" | "placeholders" | null;
 
@@ -160,13 +160,18 @@ export function ServiceDetail({ vaultId, credentialId, user }: { vaultId: string
     cred.reload();
   };
 
-  // The server answers for a service with no test request too ("not tested"),
-  // so the button is there for every service an admin may change.
-  const canTest = isAdmin;
-  const testReason = isAdmin ? undefined : ADMIN_ONLY;
+  // An imported template without a test request can never be tested: say
+  // so on the button rather than let it run and answer "can't be tested".
+  const untestable = untestableReason(
+    c && templates.data?.find((t) => t.template.id === c.template_id && t.template.version === c.template_version),
+  );
+  const canTest = isAdmin && !untestable;
+  const testReason = !isAdmin ? ADMIN_ONLY : untestable;
   // A fresh result, else the last one kept with the service, unless it
   // came with the metadata from before an edit made here.
-  const shownTest = testToShow(result, c, staleRevision);
+  // An untestable service with no result (an edit cleared it) still says
+  // why, since Test is disabled and cannot fetch the explanation.
+  const shownTest = testOrUntestable(testToShow(result, c, staleRevision), untestable);
 
   return (
     <PageContainer>
@@ -475,16 +480,30 @@ function RotateForm({
     template?.credential_fields ??
     credential.field_names.map((n) => ({ name: n, label: n, required: true, description: "" }));
   const [secrets, setSecrets] = useState(() => initialSecrets(fields, [], null));
+  // In N days, as API keys take it, or an exact date for a secret whose
+  // upstream deadline is known to the minute.
+  const [expiryMode, setExpiryMode] = useState<"days" | "date">("days");
+  const [days, setDays] = useState("");
   const [expires, setExpires] = useState("");
-  const expiry = expiryToSend(expires, new Date());
+  const expiryAt = (now: Date) => (expiryMode === "days" ? expiryInDays(days, now) : expiryToSend(expires, now));
+  // A date can pass while the dialog is open: what submitting found wrong
+  // is shown until the field changes.
+  const [submitProblem, setSubmitProblem] = useState<string | undefined>();
+  const typed = expiryAt(new Date());
+  const expiry = expiryShown(typed, submitProblem);
   const action = useAction();
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (expiry.problem) return;
+    // Counted from when it is sent, not from when the form last rendered.
+    const deadline = expiryAt(new Date());
+    if (deadline.problem) {
+      setSubmitProblem(deadline.problem);
+      return;
+    }
     const ok = await action.run(() =>
       put<CredentialMeta>(`/credentials/${credential.id}/secret`, {
         fields: secretValues(secrets),
-        not_after: expiry.value ?? null,
+        not_after: deadline.value ?? null,
       }),
     );
     setSecrets(initialSecrets(fields, [], null));
@@ -504,18 +523,67 @@ function RotateForm({
         />
       ))}
       <Field
-        label="Expires (optional)"
+        label={
+          <span>
+            {expiryMode === "days" ? "Expires in (days)" : "Expires"}
+            <span className="font-normal text-muted-foreground"> (optional)</span>
+          </span>
+        }
+        labelAction={
+          <button
+            type="button"
+            onClick={() => {
+              setExpiryMode(expiryMode === "days" ? "date" : "days");
+              setSubmitProblem(undefined);
+            }}
+            className="text-xs font-normal text-muted-foreground hover:text-foreground"
+          >
+            {expiryMode === "days" ? "Pick a date instead" : "Enter days instead"}
+          </button>
+        }
         htmlFor="rotate-expires"
-        hint="When the new secret stops working upstream. The proxy stops sending it then."
+        hint={
+          expiry.value ? (
+            <>
+              Expires <Exact at={expiry.value} />. The proxy stops sending it then.
+            </>
+          ) : (
+            "When the new secret stops working upstream. Leave it empty if it never does."
+          )
+        }
         error={expiry.problem}
+        errorId="rotate-expires-error"
       >
-        <Input
-          id="rotate-expires"
-          type="datetime-local"
-          value={expires}
-          onChange={(e) => setExpires(e.target.value)}
-          aria-invalid={Boolean(expiry.problem)}
-        />
+        {expiryMode === "days" ? (
+          <Input
+            id="rotate-expires"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_SECRET_DAYS}
+            placeholder="90"
+            className="md:w-40"
+            value={days}
+            onChange={(e) => {
+              setDays(e.target.value);
+              setSubmitProblem(undefined);
+            }}
+            aria-invalid={Boolean(expiry.problem)}
+            aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
+          />
+        ) : (
+          <Input
+            id="rotate-expires"
+            type="datetime-local"
+            value={expires}
+            onChange={(e) => {
+              setExpires(e.target.value);
+              setSubmitProblem(undefined);
+            }}
+            aria-invalid={Boolean(expiry.problem)}
+            aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
+          />
+        )}
       </Field>
       <DialogActions>
         <Button type="button" variant="outline" onClick={onCancel}>

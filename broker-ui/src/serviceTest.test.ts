@@ -13,6 +13,8 @@ import {
   testAdvice,
   testFix,
   testTitle,
+  testOrUntestable,
+  untestableReason,
   testTone,
   type StepFacts,
 } from "./serviceTest";
@@ -150,7 +152,7 @@ describe("next steps", () => {
   test("a service with no test request is never ticked", () => {
     const steps = nextSteps(facts({ test: result("no_probe") }));
     expect(steps[0]?.state).toBe("pending");
-    expect(steps[0]?.detail).toBe("Not tested");
+    expect(steps[0]?.detail).toBe("Can't be tested");
     expect(steps[0]?.action).toBeUndefined();
     // Untested is not unusable: with a bundle and a proxy, it is ready.
     expect(steps[3]?.detail).toBe("Ready");
@@ -164,9 +166,33 @@ describe("next steps", () => {
     expect(canRetest(failed)).toBe(true);
   });
 
+  test("only an imported template without a test request is known untestable before Test", () => {
+    const validation = { method: "GET", path: "/", expect_status: [200] };
+    expect(untestableReason({ source: "imported", template: {} })).toContain("No test request is defined");
+    expect(untestableReason({ source: "imported", template: { validation } })).toBeUndefined();
+    // A built-in stored before the catalogue gave it a test request: the
+    // server tests it with the catalogue's, so Test stays usable.
+    expect(untestableReason({ source: "builtin", template: {} })).toBeUndefined();
+    // Not loaded yet: unknown, so the button stays usable and the server answers.
+    expect(untestableReason(undefined)).toBeUndefined();
+  });
+
+  test("an untestable service with no result still says it can't be tested", () => {
+    const why = untestableReason({ source: "imported", template: {} });
+    const shown = testOrUntestable(null, why);
+    expect(shown?.outcome).toBe("no_probe");
+    expect(shown && testAdvice(shown)).toBe(
+      "No test request is defined for this service, so its key can't be checked from here.",
+    );
+    // A result in hand wins, and a testable service with none shows none.
+    const kept = result("accepted");
+    expect(testOrUntestable(kept, why)).toBe(kept);
+    expect(testOrUntestable(null, undefined)).toBeNull();
+  });
+
   test("a test that could not run says why, not that none is defined", () => {
     const none = { ...result("no_probe"), detail: "not tested: no test request defined for this service" };
-    expect(testAdvice(none)).toBe("No test request defined for this service.");
+    expect(testAdvice(none)).toBe("No test request is defined for this service, so its key can't be checked from here.");
     const wildcard = {
       ...result("no_probe"),
       detail: "not tested: the service only has wildcard hosts, so there is no host to send a test to",

@@ -33,7 +33,7 @@ export function testTitle(test: CredentialTest): string {
     case "timed_out":
       return `${host(test)} didn't answer in time`;
     case "no_probe":
-      return "Not tested";
+      return "Can't be tested";
     case "unavailable":
       return "Tests are off on this server";
     case "rate_limited":
@@ -57,9 +57,12 @@ export function testAdvice(test: CredentialTest): string {
       return test.detail;
     case "blocked":
       return "Its address is private. Allow the range under Settings → Private addresses, then test again.";
-    case "no_probe":
+    case "no_probe": {
       // The server says why: none defined, or one it may not send.
-      return sentence(test.detail.replace(/^not tested:\s*/i, "")) ?? NO_PROBE;
+      const why = test.detail.replace(/^not tested:\s*/i, "");
+      if (/^no test request defined\b/i.test(why)) return NO_PROBE;
+      return sentence(why) ?? NO_PROBE;
+    }
     case "unavailable":
       return "This server makes no outbound test requests.";
     case "rate_limited":
@@ -77,6 +80,23 @@ function sentence(text: string): string | null {
   if (!t) return null;
   const s = t.charAt(0).toUpperCase() + t.slice(1);
   return /[.!?]$/.test(s) ? s : `${s}.`;
+}
+
+/** Whether a request was sent: "tested just now" is false otherwise. */
+export function testRan(test: CredentialTest): boolean {
+  return !(test.outcome === "no_probe" || test.outcome === "unavailable" || test.outcome === "rate_limited");
+}
+
+/**
+ * Why a service can't be tested before anyone presses Test, if that is
+ * known. Only for an imported template: the server gives a built-in one
+ * stored without a test request the catalogue's request for the same id
+ * and version, which the console can't see, so there it asks the server.
+ */
+export function untestableReason(
+  stored: { source: "builtin" | "imported"; template: { validation?: unknown } } | undefined,
+): string | undefined {
+  return stored?.source === "imported" && !stored.template.validation ? NO_PROBE : undefined;
 }
 
 export function testTone(test: CredentialTest): TestTone {
@@ -123,6 +143,28 @@ export function shownTest(
   if (fresh) return fresh;
   if (!meta?.last_test || meta.updated_at === staleRevision) return null;
   return meta.last_test;
+}
+
+/**
+ * What the page shows for a service that can never be tested (`untestable`,
+ * from `untestableReason`) when it holds no result, as after a secret or
+ * header edit cleared it: the same "can't be tested" answer the server
+ * would give, so the page keeps saying why Test is unavailable. It never
+ * ran, so it carries no time.
+ */
+export function testOrUntestable(shown: CredentialTest | null, untestable: string | undefined): CredentialTest | null {
+  if (shown || !untestable) return shown;
+  return {
+    outcome: "no_probe",
+    ok: false,
+    host: null,
+    method: null,
+    path: null,
+    status: null,
+    detail: "not tested: no test request defined for this service",
+    tested_at: "",
+    tested_by: "",
+  };
 }
 
 export function serviceHref(vaultId: string, credentialId: string): string {
