@@ -67,7 +67,7 @@ import { Skeleton } from "../components/ui/skeleton";
 import { useActorNames } from "./Audit";
 import { RequestLog } from "./RequestLog";
 import { SecretSummary, templateOf } from "./Services";
-import { expiryInDays, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "../secretExpiry";
+import { expiryInDays, expiryShown, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "../secretExpiry";
 
 type Editing = "secret" | "headers" | "placeholders" | null;
 
@@ -484,13 +484,20 @@ function RotateForm({
   const [days, setDays] = useState("");
   const [expires, setExpires] = useState("");
   const expiryAt = (now: Date) => (expiryMode === "days" ? expiryInDays(days, now) : expiryToSend(expires, now));
-  const expiry = expiryAt(new Date());
+  // A date can pass while the dialog is open: what submitting found wrong
+  // is shown until the field changes.
+  const [submitProblem, setSubmitProblem] = useState<string | undefined>();
+  const typed = expiryAt(new Date());
+  const expiry = expiryShown(typed, submitProblem);
   const action = useAction();
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     // Counted from when it is sent, not from when the form last rendered.
     const deadline = expiryAt(new Date());
-    if (deadline.problem) return;
+    if (deadline.problem) {
+      setSubmitProblem(deadline.problem);
+      return;
+    }
     const ok = await action.run(() =>
       put<CredentialMeta>(`/credentials/${credential.id}/secret`, {
         fields: secretValues(secrets),
@@ -525,6 +532,7 @@ function RotateForm({
               onClick={(e) => {
                 e.preventDefault();
                 setExpiryMode(expiryMode === "days" ? "date" : "days");
+                setSubmitProblem(undefined);
               }}
               className="text-xs font-normal text-muted-foreground hover:text-foreground"
             >
@@ -555,7 +563,10 @@ function RotateForm({
             placeholder="90"
             className="md:w-40"
             value={days}
-            onChange={(e) => setDays(e.target.value)}
+            onChange={(e) => {
+              setDays(e.target.value);
+              setSubmitProblem(undefined);
+            }}
             aria-invalid={Boolean(expiry.problem)}
             aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
           />
@@ -564,7 +575,10 @@ function RotateForm({
             id="rotate-expires"
             type="datetime-local"
             value={expires}
-            onChange={(e) => setExpires(e.target.value)}
+            onChange={(e) => {
+              setExpires(e.target.value);
+              setSubmitProblem(undefined);
+            }}
             aria-invalid={Boolean(expiry.problem)}
             aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
           />

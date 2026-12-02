@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from "bun:test";
-import { expiryInDays, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "./secretExpiry";
+import { expiryInDays, expiryShown, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "./secretExpiry";
 
 const now = new Date("2026-06-01T12:00:00Z");
 
@@ -35,5 +35,15 @@ describe("a secret's deadline", () => {
     for (const bad of ["1.5", "-3", "ten", "1e3"]) {
       expect(expiryInDays(bad, now).problem).toContain("whole number");
     }
+  });
+
+  test("a date that passed while the form was open is shown, not swallowed", () => {
+    const deadline = new Date("2026-06-01T12:05").getTime();
+    const typed = expiryToSend("2026-06-01T12:05", new Date(deadline - 60_000));
+    expect(typed.problem).toBeUndefined();
+    const atSubmit = expiryToSend("2026-06-01T12:05", new Date(deadline + 60_000));
+    expect(atSubmit.problem).toContain("has passed");
+    expect(expiryShown(typed, atSubmit.problem)).toEqual({ problem: atSubmit.problem });
+    expect(expiryShown(typed, undefined)).toBe(typed);
   });
 });

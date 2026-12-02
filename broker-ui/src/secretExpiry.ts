@@ -38,3 +38,15 @@ export function expiryInDays(days: string, now: Date): { value?: string | null; 
   if (n < 1 || n > MAX_SECRET_DAYS) return { problem: `Enter between 1 and ${MAX_SECRET_DAYS} days.` };
   return { value: new Date(now.getTime() + n * 86_400_000).toISOString() };
 }
+
+/**
+ * What the expiry field shows: a problem found on submit (a date that passed
+ * while the form was open) wins over the field's value as last typed, until
+ * the field changes and the caller clears it.
+ */
+export function expiryShown(
+  typed: { value?: string | null; problem?: string },
+  submitProblem: string | undefined,
+): { value?: string | null; problem?: string } {
+  return submitProblem ? { problem: submitProblem } : typed;
+}
