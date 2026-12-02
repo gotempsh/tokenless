@@ -160,9 +160,11 @@ export function ServiceDetail({ vaultId, credentialId, user }: { vaultId: string
     cred.reload();
   };
 
-  // A template without a test request can never be tested: say so on the
-  // button rather than let it run and answer "can't be tested".
-  const untestable = untestableReason(template);
+  // An imported template without a test request can never be tested: say
+  // so on the button rather than let it run and answer "can't be tested".
+  const untestable = untestableReason(
+    c && templates.data?.find((t) => t.template.id === c.template_id && t.template.version === c.template_version),
+  );
   const canTest = isAdmin && !untestable;
   const testReason = !isAdmin ? ADMIN_ONLY : untestable;
   // A fresh result, else the last one kept with the service, unless it

@@ -165,9 +165,13 @@ describe("next steps", () => {
     expect(canRetest(failed)).toBe(true);
   });
 
-  test("a template without a test request is known untestable before anyone presses Test", () => {
-    expect(untestableReason({})).toContain("No test request is defined");
-    expect(untestableReason({ validation: { method: "GET", path: "/", expect_status: [200] } })).toBeUndefined();
+  test("only an imported template without a test request is known untestable before Test", () => {
+    const validation = { method: "GET", path: "/", expect_status: [200] };
+    expect(untestableReason({ source: "imported", template: {} })).toContain("No test request is defined");
+    expect(untestableReason({ source: "imported", template: { validation } })).toBeUndefined();
+    // A built-in stored before the catalogue gave it a test request: the
+    // server tests it with the catalogue's, so Test stays usable.
+    expect(untestableReason({ source: "builtin", template: {} })).toBeUndefined();
     // Not loaded yet: unknown, so the button stays usable and the server answers.
     expect(untestableReason(undefined)).toBeUndefined();
   });

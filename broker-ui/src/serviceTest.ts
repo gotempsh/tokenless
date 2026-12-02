@@ -87,9 +87,16 @@ export function testRan(test: CredentialTest): boolean {
   return !(test.outcome === "no_probe" || test.outcome === "unavailable" || test.outcome === "rate_limited");
 }
 
-/** Why a service can't be tested before anyone presses Test, if that is known. */
-export function untestableReason(template: { validation?: unknown } | undefined): string | undefined {
-  return template && !template.validation ? NO_PROBE : undefined;
+/**
+ * Why a service can't be tested before anyone presses Test, if that is
+ * known. Only for an imported template: the server gives a built-in one
+ * stored without a test request the catalogue's request for the same id
+ * and version, which the console can't see, so there it asks the server.
+ */
+export function untestableReason(
+  stored: { source: "builtin" | "imported"; template: { validation?: unknown } } | undefined,
+): string | undefined {
+  return stored?.source === "imported" && !stored.template.validation ? NO_PROBE : undefined;
 }
 
 export function testTone(test: CredentialTest): TestTone {
