@@ -340,6 +340,7 @@ export function Status({ tone, children }: { tone: Tone; children: ReactNode }) 
 /** A label above its control, with an optional hint underneath. */
 export function Field({
   label,
+  labelAction,
   htmlFor,
   hint,
   error,
@@ -348,6 +349,9 @@ export function Field({
   children,
 }: {
   label: ReactNode;
+  /** A control beside the label (a mode switch), kept out of the <label> so
+   * it is not part of the field's accessible name. */
+  labelAction?: ReactNode;
   htmlFor?: string;
   hint?: ReactNode;
   /** What is wrong with the value, shown instead of the hint. */
@@ -358,7 +362,14 @@ export function Field({
 }) {
   return (
     <div className={cn("space-y-2", className)}>
-      <Label htmlFor={htmlFor}>{label}</Label>
+      {labelAction ? (
+        <div className="flex items-baseline justify-between gap-3">
+          <Label htmlFor={htmlFor}>{label}</Label>
+          {labelAction}
+        </div>
+      ) : (
+        <Label htmlFor={htmlFor}>{label}</Label>
+      )}
       {children}
       {error ? (
         <p id={errorId} role="alert" className="text-xs text-destructive">

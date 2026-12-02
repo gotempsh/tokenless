@@ -47,7 +47,7 @@ import {
 } from "../components/common";
 import { ServiceLogo } from "../components/ServiceLogo";
 import { TestResult } from "../components/ServiceTest";
-import { editChangesTest, serviceHref, shownTest as testToShow, untestableReason } from "../serviceTest";
+import { editChangesTest, serviceHref, shownTest as testToShow, testOrUntestable, untestableReason } from "../serviceTest";
 import { DetailLayout, Fact, FactList } from "../components/layout";
 import {
   EMPTY_SECRET,
@@ -169,7 +169,9 @@ export function ServiceDetail({ vaultId, credentialId, user }: { vaultId: string
   const testReason = !isAdmin ? ADMIN_ONLY : untestable;
   // A fresh result, else the last one kept with the service, unless it
   // came with the metadata from before an edit made here.
-  const shownTest = testToShow(result, c, staleRevision);
+  // An untestable service with no result (an edit cleared it) still says
+  // why, since Test is disabled and cannot fetch the explanation.
+  const shownTest = testOrUntestable(testToShow(result, c, staleRevision), untestable);
 
   return (
     <PageContainer>
@@ -522,23 +524,22 @@ function RotateForm({
       ))}
       <Field
         label={
-          <span className="flex w-full items-baseline justify-between gap-3">
-            <span>
-              {expiryMode === "days" ? "Expires in (days)" : "Expires"}
-              <span className="font-normal text-muted-foreground"> (optional)</span>
-            </span>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                setExpiryMode(expiryMode === "days" ? "date" : "days");
-                setSubmitProblem(undefined);
-              }}
-              className="text-xs font-normal text-muted-foreground hover:text-foreground"
-            >
-              {expiryMode === "days" ? "Pick a date instead" : "Enter days instead"}
-            </button>
+          <span>
+            {expiryMode === "days" ? "Expires in (days)" : "Expires"}
+            <span className="font-normal text-muted-foreground"> (optional)</span>
           </span>
+        }
+        labelAction={
+          <button
+            type="button"
+            onClick={() => {
+              setExpiryMode(expiryMode === "days" ? "date" : "days");
+              setSubmitProblem(undefined);
+            }}
+            className="text-xs font-normal text-muted-foreground hover:text-foreground"
+          >
+            {expiryMode === "days" ? "Pick a date instead" : "Enter days instead"}
+          </button>
         }
         htmlFor="rotate-expires"
         hint={

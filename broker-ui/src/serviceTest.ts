@@ -145,6 +145,28 @@ export function shownTest(
   return meta.last_test;
 }
 
+/**
+ * What the page shows for a service that can never be tested (`untestable`,
+ * from `untestableReason`) when it holds no result, as after a secret or
+ * header edit cleared it: the same "can't be tested" answer the server
+ * would give, so the page keeps saying why Test is unavailable. It never
+ * ran, so it carries no time.
+ */
+export function testOrUntestable(shown: CredentialTest | null, untestable: string | undefined): CredentialTest | null {
+  if (shown || !untestable) return shown;
+  return {
+    outcome: "no_probe",
+    ok: false,
+    host: null,
+    method: null,
+    path: null,
+    status: null,
+    detail: "not tested: no test request defined for this service",
+    tested_at: "",
+    tested_by: "",
+  };
+}
+
 export function serviceHref(vaultId: string, credentialId: string): string {
   return `#/vaults/${vaultId}/services/${credentialId}`;
 }
