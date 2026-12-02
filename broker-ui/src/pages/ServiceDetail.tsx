@@ -67,7 +67,7 @@ import { Skeleton } from "../components/ui/skeleton";
 import { useActorNames } from "./Audit";
 import { RequestLog } from "./RequestLog";
 import { SecretSummary, templateOf } from "./Services";
-import { expiryToSend, secretExpired } from "../secretExpiry";
+import { expiryInDays, expiryToSend, MAX_SECRET_DAYS, secretExpired } from "../secretExpiry";
 
 type Editing = "secret" | "headers" | "placeholders" | null;
 
@@ -476,16 +476,23 @@ function RotateForm({
     template?.credential_fields ??
     credential.field_names.map((n) => ({ name: n, label: n, required: true, description: "" }));
   const [secrets, setSecrets] = useState(() => initialSecrets(fields, [], null));
+  // In N days, as API keys take it, or an exact date for a secret whose
+  // upstream deadline is known to the minute.
+  const [expiryMode, setExpiryMode] = useState<"days" | "date">("days");
+  const [days, setDays] = useState("");
   const [expires, setExpires] = useState("");
-  const expiry = expiryToSend(expires, new Date());
+  const expiryAt = (now: Date) => (expiryMode === "days" ? expiryInDays(days, now) : expiryToSend(expires, now));
+  const expiry = expiryAt(new Date());
   const action = useAction();
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (expiry.problem) return;
+    // Counted from when it is sent, not from when the form last rendered.
+    const deadline = expiryAt(new Date());
+    if (deadline.problem) return;
     const ok = await action.run(() =>
       put<CredentialMeta>(`/credentials/${credential.id}/secret`, {
         fields: secretValues(secrets),
-        not_after: expiry.value ?? null,
+        not_after: deadline.value ?? null,
       }),
     );
     setSecrets(initialSecrets(fields, [], null));
@@ -505,18 +512,61 @@ function RotateForm({
         />
       ))}
       <Field
-        label="Expires (optional)"
+        label={
+          <span className="flex w-full items-baseline justify-between gap-3">
+            <span>
+              {expiryMode === "days" ? "Expires in (days)" : "Expires"}
+              <span className="font-normal text-muted-foreground"> (optional)</span>
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                setExpiryMode(expiryMode === "days" ? "date" : "days");
+              }}
+              className="text-xs font-normal text-muted-foreground hover:text-foreground"
+            >
+              {expiryMode === "days" ? "Pick a date instead" : "Enter days instead"}
+            </button>
+          </span>
+        }
         htmlFor="rotate-expires"
-        hint="When the new secret stops working upstream. The proxy stops sending it then."
+        hint={
+          expiry.value ? (
+            <>
+              Expires <Exact at={expiry.value} />. The proxy stops sending it then.
+            </>
+          ) : (
+            "When the new secret stops working upstream. Leave it empty if it never does."
+          )
+        }
         error={expiry.problem}
+        errorId="rotate-expires-error"
       >
-        <Input
-          id="rotate-expires"
-          type="datetime-local"
-          value={expires}
-          onChange={(e) => setExpires(e.target.value)}
-          aria-invalid={Boolean(expiry.problem)}
-        />
+        {expiryMode === "days" ? (
+          <Input
+            id="rotate-expires"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_SECRET_DAYS}
+            placeholder="90"
+            className="md:w-40"
+            value={days}
+            onChange={(e) => setDays(e.target.value)}
+            aria-invalid={Boolean(expiry.problem)}
+            aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
+          />
+        ) : (
+          <Input
+            id="rotate-expires"
+            type="datetime-local"
+            value={expires}
+            onChange={(e) => setExpires(e.target.value)}
+            aria-invalid={Boolean(expiry.problem)}
+            aria-describedby={expiry.problem ? "rotate-expires-error" : undefined}
+          />
+        )}
       </Field>
       <DialogActions>
         <Button type="button" variant="outline" onClick={onCancel}>
