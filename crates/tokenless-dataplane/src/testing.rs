@@ -335,7 +335,16 @@ pub async fn https_echo_authorization_upstream() -> (u16, CertificateDer<'static
                             .then(|| value.trim().to_string())
                     })
                     .unwrap_or_default();
-                let auth = seen(&auth);
+                // A header only the proxy may read must never arrive here.
+                let leaked = head.lines().any(|l| {
+                    l.split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("tokenless-rule"))
+                });
+                let auth = if leaked {
+                    format!("{} [tokenless-rule leaked]", seen(&auth))
+                } else {
+                    seen(&auth)
+                };
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth}",
                     auth.len()

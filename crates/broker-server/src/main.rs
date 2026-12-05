@@ -2456,6 +2456,9 @@ fn describe_services(found: &PortServices) -> String {
             s.methods.join(","),
             s.paths.join(" ")
         );
+        // What a request sends in `Tokenless-Rule` to pick this service
+        // when another on the same host matches it as well.
+        let _ = writeln!(out, "  rule:    {} ({})", s.rule_id, s.rule);
         for p in &s.placeholders {
             let _ = writeln!(out, "  {}", inject::reference(s, p));
             let places: Vec<&str> = p.locations.iter().map(|l| l.as_str()).collect();
@@ -3001,6 +3004,36 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_info_shows_the_rule_a_request_can_name() {
+        use tokenless_control::service::sessions::DiscoveredService;
+        use tokenless_core::ids::RuleId;
+        let service = |credential: &str| DiscoveredService {
+            grant_expires_at: None,
+            rule_id: RuleId::new(),
+            rule: format!("{credential} rule"),
+            credential: credential.into(),
+            template_id: "github".into(),
+            service: "GitHub".into(),
+            hosts: vec!["api.github.com".into()],
+            paths: vec!["/*".into()],
+            methods: vec!["*".into()],
+            enabled: true,
+            placeholders: vec![],
+            kind: Default::default(),
+            mcp_path: None,
+        };
+        let (work, personal) = (service("Work GitHub"), service("Personal GitHub"));
+        let shown = super::describe_services(&super::PortServices {
+            bundle: Some("two-accounts".into()),
+            services: vec![work.clone(), personal.clone()],
+        });
+        for s in [&work, &personal] {
+            let line = format!("  rule:    {} ({})", s.rule_id, s.rule);
+            assert!(shown.contains(&line), "{shown}");
+        }
+    }
+
     #[test]
     fn login_accepts_sso_and_rejects_password_or_browser_flag_conflicts() {
         use clap::Parser;
