@@ -49,10 +49,17 @@ service in the same vault already works.
    would send. For Git, include the request query, repository and operation:
    a matching Git-scoped rule ranks above ordinary prefixes. Among ordinary
    paths an exact match wins, followed by the longest matching prefix.
-   If top matches send different credentials, the proxy returns 403. If the
-   winner belongs to another service or metadata cannot resolve a tie,
-   report the requested service’s access as unverified. Never read secrets
-   to settle a tie.
+   If top matches send different credentials, the proxy returns 403 unless
+   the request names one rule in a `Tokenless-Rule` header (section 2, "Two
+   accounts on one service"). If the winner belongs to another service or
+   metadata cannot resolve a tie, report the requested service’s access as
+   unverified. Never read secrets to settle a tie.
+   To connect a second account of a service that is already there, give it
+   its own name (`--name "Personal GitHub"`) and an explicit
+   `--secret-file` path, since the default path is per template. Put it in
+   its own bundle when one job uses one account; put both in one bundle
+   only when one agent must use both, and then tell the user requests have
+   to name the rule (section 2).
    For MCP, check only the selected rule’s `allow.mcp_tools`: omission permits
    every tool and an empty list permits no tool calls. For example, an exact
    POST /mcp rule with an empty list refuses a call even when POST /* permits
@@ -161,10 +168,12 @@ Access bundle: code-review
 GitHub — github
   hosts:   api.github.com, uploads.github.com
   allowed: GET,HEAD /*
+  rule:    0192e6c4-7a1b-7c3e-9f00-2b4d6e8a1c35 (github)
 
 OpenAI — openai
   hosts:   api.openai.com
   allowed: * /v1/*
+  rule:    0192e6c4-7a1b-7c3e-9f00-5d7f9b1c3e57 (openai)
   cb://openai/token
     send __OPENAI_API_KEY__ in the header and the proxy puts the real value there (exported as OPENAI_API_KEY)
 ```
@@ -209,6 +218,32 @@ When a tool will not start without a key:
 
 A placeholder or a dummy value is worthless outside the proxy, so it is
 fine to print or log either.
+
+### Two accounts on one service
+
+A session can hold two services on the same host, such as a work and a
+personal GitHub. When both allow a request equally, the proxy refuses it
+(403 `rules <a> and <b> in this session both allow ...`) rather than pick
+one. Name the one to use with the `Tokenless-Rule` header, set to its
+`rule:` id from `session info` (`services[].rule_id` with `--json`):
+
+```sh
+curl -H "Tokenless-Rule: $PERSONAL_RULE" https://api.github.com/user
+gh api -H "Tokenless-Rule: $PERSONAL_RULE" /user
+git -c http.extraHeader="Tokenless-Rule: $PERSONAL_RULE" clone https://github.com/acme/widgets.git
+```
+
+- The request then uses that rule's credential, or is refused when that
+  rule doesn't allow it; the proxy never falls back to another service.
+  It can only pick a rule your session already holds, and it removes the
+  header before the request leaves.
+- Pick the account the user asked for, by the service name `session info`
+  shows. When it's unclear which one a task should use, ask; don't try
+  one and then the other.
+- A tool that can't send a header can't choose this way. Ask the user for
+  a bundle with only that account, and run the tool behind it.
+- Header names are case-insensitive. Without the header, requests that
+  don't tie work as before.
 
 Rules of thumb:
 
@@ -270,6 +305,10 @@ plain-text reason:
 |---|---|---|
 | 403 `no rule in this session allows <METHOD> <path> on <host>` | The host is brokered, but not for this method or path | Don't retry another way. Tell the user which access is missing (method, path, host) so they can widen the rule or the bundle |
 | 403 `no rule in this session covers <host>` | The host isn't in your session and unmatched hosts are blocked | Ask the user to add the service to the bundle |
+| 403 `rules <a> and <b> in this session both allow ...` | Two services in your session (two accounts, say) match this request equally | Name the one the user wants in `Tokenless-Rule`, as in section 2 |
+| 403 `rule <id>, named in tokenless-rule, does not allow ...` | The rule you named doesn't cover this method or path | Check the id; don't switch to the other account without asking |
+| 403 `tokenless-rule names rule <id>, which this session does not hold` | That id isn't one of your session's rules | Use an id from `tokenless session info --json` |
+| 400 `tokenless-rule must be a rule id ...` or `send one tokenless-rule header ...` | The header is not one rule id | Send one header with one id |
 | 403 `<host> resolves to <ip>, which is ...` | Egress to that address range is blocked | Ask an admin; don't work around it |
 | 407 `proxy session rejected: ...` | The session expired or was revoked | Use the replacement-session procedure above to preserve the workload’s restrictions |
 | 429 `session request limit of <n> reached` | The session has used all the requests it was minted with | Stop and tell the user; retrying won't help |

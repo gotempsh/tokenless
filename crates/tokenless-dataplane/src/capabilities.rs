@@ -50,6 +50,10 @@ pub enum Capability {
     /// and a response that cannot be scanned (compressed, partial) is
     /// withheld. See [`crate::scrub`].
     ResponseRedaction,
+    /// A request names the session rule it uses in `Tokenless-Rule`, so two
+    /// services on one host (two accounts of an API) can share a session.
+    /// See [`crate::proxy::RULE_HEADER`].
+    NamedRule,
 }
 
 impl Capability {
@@ -63,6 +67,7 @@ impl Capability {
             Capability::GitScope => "git_scope",
             Capability::RevocationAck => "revocation_ack",
             Capability::ResponseRedaction => "response_redaction",
+            Capability::NamedRule => "named_rule",
         }
     }
 }
@@ -83,6 +88,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::GitScope,
     Capability::RevocationAck,
     Capability::ResponseRedaction,
+    Capability::NamedRule,
 ];
 
 /// What a data plane enforces and which snapshots it reads.
@@ -156,5 +162,7 @@ mod tests {
             serde_json::to_string(&Capability::RevocationAck).unwrap(),
             "\"revocation_ack\""
         );
+        assert!(all.supports(Capability::NamedRule));
+        assert_eq!(Capability::NamedRule.as_str(), "named_rule");
     }
 }
