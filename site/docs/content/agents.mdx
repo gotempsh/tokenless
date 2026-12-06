@@ -230,7 +230,10 @@ plain-text reason.
 | Status | Meaning |
 |---|---|
 | 403 `no rule in this session allows ...` | The host is in the session, but not this method or path. Widen the rule or the bundle. |
-| 403 `rules <a> and <b> in this session both allow ...` | Two services on this host match the request equally and send different credentials. Narrow one rule's paths. |
+| 403 `rules <a> and <b> in this session both allow ...` | Two services on this host match the request equally and send different credentials. Narrow one rule's paths, or name one in the request ([Two accounts](./concepts.mdx#two-accounts-of-one-service)). |
+| 403 `rule <id>, named in tokenless-rule, does not allow ...` | The rule the request named doesn't allow this method or path; no other rule is tried. |
+| 403 `tokenless-rule names rule <id>, which this session does not hold` | The request named a rule outside the session. |
+| 400 `tokenless-rule must be a rule id ...` | The `Tokenless-Rule` header isn't exactly one rule id. |
 | 403 `no rule in this session covers <host>` | Other hosts are blocked and this one isn't in the session. |
 | 403 `<host> resolves to <ip>, which is ...` | Connections to that address range are blocked (see [Settings](./settings.mdx#private-addresses)). |
 | 407 `proxy session rejected: ...` | The session expired or was revoked. |
