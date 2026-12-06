@@ -2790,8 +2790,11 @@ async fn update_command(args: UpdateArgs) -> Result<ExitCode, CliError> {
             Err(_) => std::future::pending().await,
         }
     };
+    // Biased, so the signal listeners are installed before the update's
+    // first poll stages its file: a stop signal in between would otherwise
+    // kill the process outright and leave that file behind.
     let outcome = tokio::select! {
-        outcome = update::update(&options, &installed, &current) => outcome?,
+        biased;
         signal = interrupted => {
             return Err(UpdateError::Interrupted {
                 signal,
@@ -2799,6 +2802,7 @@ async fn update_command(args: UpdateArgs) -> Result<ExitCode, CliError> {
             }
             .into())
         }
+        outcome = update::update(&options, &installed, &current) => outcome?,
     };
     match outcome {
         UpdateOutcome::UpToDate { current, latest } if latest < current => {
