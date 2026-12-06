@@ -1131,6 +1131,35 @@ pub(crate) fn audit_best_effort(
     }
 }
 
+/// [`audit_best_effort`] for refusing an intercepted request during rule
+/// choice: when the request named its rule, the event records that, as the
+/// inject event does.
+fn audit_rule_refusal(
+    shared: &ProxyShared,
+    claims: &SessionClaims,
+    host: &str,
+    port: u16,
+    request: (&str, &str),
+    reason: &str,
+    named: Option<RuleId>,
+) {
+    let mut event = proxy_event(
+        shared,
+        claims,
+        "proxy.deny",
+        AuditOutcome::Denied,
+        host,
+        port,
+        Some(request),
+    )
+    .detail("reason", reason.to_string());
+    if named.is_some() {
+        event = event.detail("rule_named_by", RULE_HEADER.as_str());
+    }
+    let _ = shared.audit.try_record(event);
+    crate::quarantine::count_refusal(shared, claims);
+}
+
 /// An event about the session behind `claims`: its scope, id and labels.
 pub(crate) fn session_event(
     shared: &ProxyShared,
@@ -1258,17 +1287,16 @@ pub(crate) async fn handle_intercepted(
     if let Some(id) = named {
         if !session_rules(&snapshot, claims).any(|r| r.id == id) {
             Metrics::inc(&shared.metrics.requests_denied_total);
-            audit_best_effort(
+            audit_rule_refusal(
                 shared,
                 claims,
-                "proxy.deny",
-                AuditOutcome::Denied,
                 &ctx.host,
                 ctx.port,
-                Some((&method, &path)),
+                (&method, &path),
                 &format!(
                     "unknown_rule: the request named rule {id}, which the session does not hold"
                 ),
+                named,
             );
             return respond(
                 StatusCode::FORBIDDEN,
@@ -1297,18 +1325,17 @@ pub(crate) async fn handle_intercepted(
             // Only an ended grant allows it: say so rather than "no rule".
             if let RuleChoice::One(ended) | RuleChoice::Ambiguous(ended, _) = choose(false) {
                 Metrics::inc(&shared.metrics.requests_denied_total);
-                audit_best_effort(
+                audit_rule_refusal(
                     shared,
                     claims,
-                    "proxy.deny",
-                    AuditOutcome::Denied,
                     &ctx.host,
                     ctx.port,
-                    Some((&method, &path)),
+                    (&method, &path),
                     &format!(
                         "grant_expired: the session's grant of rule {} has ended",
                         ended.id
                     ),
+                    named,
                 );
                 return respond(
                     StatusCode::FORBIDDEN,
@@ -1326,18 +1353,17 @@ pub(crate) async fn handle_intercepted(
             Metrics::inc(&shared.metrics.requests_denied_total);
             // The event's method and path details carry the request,
             // capped; the reason stays bounded.
-            audit_best_effort(
+            audit_rule_refusal(
                 shared,
                 claims,
-                "proxy.deny",
-                AuditOutcome::Denied,
                 &ctx.host,
                 ctx.port,
-                Some((&method, &path)),
+                (&method, &path),
                 &format!(
                     "ambiguous_rules: rules {} and {} match equally and send different credentials",
                     first.id, second.id
                 ),
+                named,
             );
             return respond(
                 StatusCode::FORBIDDEN,
@@ -1350,18 +1376,17 @@ pub(crate) async fn handle_intercepted(
     };
     let Some(rule) = rule else {
         Metrics::inc(&shared.metrics.requests_denied_total);
-        audit_best_effort(
+        audit_rule_refusal(
             shared,
             claims,
-            "proxy.deny",
-            AuditOutcome::Denied,
             &ctx.host,
             ctx.port,
-            Some((&method, &path)),
+            (&method, &path),
             &match named {
                 Some(id) => format!("named_rule_denies: rule {id}, named by the request, does not allow this method and path"),
                 None => "no rule in the session allows this method and path".to_string(),
             },
+            named,
         );
         return respond(
             StatusCode::FORBIDDEN,
@@ -2426,6 +2451,10 @@ mod tests {
         }
         let denied = denied.expect("the refusal was audited");
         assert!(denied.detail["reason"].starts_with("ambiguous_rules: "));
+        assert!(
+            !denied.detail.contains_key("rule_named_by"),
+            "a request without the header named no rule"
+        );
         for (key, value) in &denied.detail {
             assert!(
                 value.len() <= 512,
@@ -2441,14 +2470,35 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
             assert!(answer.ends_with(&seen(credential)), "{answer}");
         }
-        let injected = audit
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| e.action == "proxy.inject")
-            .all(|e| e.detail.get("rule_named_by").map(String::as_str) == Some("tokenless-rule"));
-        assert!(injected, "every injection so far was named by the header");
+        // Audit events arrive in batches, so wait for both injections
+        // before checking them: none can be missing from the check.
+        let mut injected = Vec::new();
+        for _ in 0..50 {
+            injected = audit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == "proxy.inject")
+                .cloned()
+                .collect();
+            if injected.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut targets: Vec<_> = injected.iter().map(|e| e.target.clone()).collect();
+        targets.sort();
+        let mut expected = vec![Some(format!("rule:{api}")), Some(format!("rule:{git}"))];
+        expected.sort();
+        assert_eq!(targets, expected, "one injection per named rule");
+        for e in &injected {
+            assert_eq!(
+                e.detail.get("rule_named_by").map(String::as_str),
+                Some("tokenless-rule"),
+                "{e:?}"
+            );
+        }
         // A rule the session doesn't hold is refused, not ignored.
         let other = RuleId::new();
         let answer = named("/api/v4/projects", &other.to_string()).await;
@@ -2459,9 +2509,12 @@ mod tests {
             )),
             "{answer}"
         );
-        assert!(
-            audited("unknown_rule: ").await.is_some(),
-            "the refusal was audited"
+        let refused = audited("unknown_rule: ")
+            .await
+            .expect("the refusal was audited");
+        assert_eq!(
+            refused.detail.get("rule_named_by").map(String::as_str),
+            Some("tokenless-rule")
         );
         // Neither is a value that names no rule, nor two of the header.
         let answer = named("/api/v4/projects", "github").await;
@@ -2486,9 +2539,59 @@ mod tests {
             answer.contains(&format!("rule {api}, named in tokenless-rule, does not allow GET /acme/widgets.git/info/refs")),
             "{answer}"
         );
+        let refused = audited("named_rule_denies: ")
+            .await
+            .expect("the refusal was audited");
+        assert_eq!(
+            refused.detail.get("rule_named_by").map(String::as_str),
+            Some("tokenless-rule")
+        );
+
+        // A named rule whose grant has ended is refused as ended, and the
+        // refusal records that the request named it.
+        let granted = Utc::now();
+        let ending = SessionClaims::new(
+            Scope::parse("vault:test").unwrap(),
+            vec![git, api],
+            600,
+            None,
+            BTreeMap::new(),
+            granted,
+            3600,
+        )
+        .unwrap()
+        .with_rule_deadlines(
+            &[(api, granted + chrono::Duration::milliseconds(500))].into(),
+            granted,
+        )
+        .unwrap();
+        let ending = SessionSigner::new(r.f.session_signer.clone())
+            .sign(&ending)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut tls = r.intercepted_with(&target, "localhost", &ending).await;
+        tls.write_all(
+            format!(
+                "GET /api/v4/projects HTTP/1.1\r\nHost: {target}\r\nTokenless-Rule: {api}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut answer = Vec::new();
+        let _ = tls.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
         assert!(
-            audited("named_rule_denies: ").await.is_some(),
-            "the refusal was audited"
+            answer.contains(&format!("access to rule {api} on")),
+            "{answer}"
+        );
+        let refused = audited("grant_expired: ")
+            .await
+            .expect("the refusal was audited");
+        assert_eq!(
+            refused.detail.get("rule_named_by").map(String::as_str),
+            Some("tokenless-rule")
         );
         r.dp.abort();
     }
