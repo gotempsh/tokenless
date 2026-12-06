@@ -56,15 +56,18 @@ git -c http.extraHeader="Tokenless-Rule: <git rule id>" fetch
 
 The request then uses that rule or is refused, never another. The header
 chooses only among rules the session holds, within what each allows, so it
-grants nothing. On a host the proxy intercepts, it removes the header
-before the request leaves, and the audit event, whether the request is
-sent or refused, records that the request named its rule. A host no rule
+grants nothing. On a host it intercepts, a proxy from a tokenless release
+later than 0.11 removes the header before the request leaves. The audit
+event for a request sent with the named rule, or refused while choosing
+it, records that the request named its rule; a refusal that comes before any rule is
+chosen, such as the session's request limit, does not. A host no rule
 covers can be tunnelled unread, and a header sent there then reaches it
 unchanged.
 
 Proxies from tokenless 0.11 or earlier ignore the header. Through one of
-them, tied requests are still refused, and a request that doesn't tie uses the most
-specific rule even when the header names another: a `GET /user` naming the
+them, tied requests are still refused, a request that doesn't tie uses
+the most specific rule even when the header names another, and the header
+is forwarded to the service with the request. A `GET /user` naming the
 work rule (`/*`) is sent with the personal rule's (`/user`) credential.
 Upgrade every proxy that serves the session before relying on
 `Tokenless-Rule`.

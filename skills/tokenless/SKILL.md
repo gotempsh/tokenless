@@ -239,14 +239,14 @@ git -c http.extraHeader="Tokenless-Rule: $PERSONAL_GIT_RULE" clone https://githu
 - The request then uses that rule's credential, or is refused when that
   rule doesn't cover the host, method and path; the proxy never falls
   back to another service. It can only pick a rule your session already
-  holds. On a host it intercepts, it removes the header before the
-  request leaves; a host no rule covers can be tunnelled unread, and then
-  gets the header unchanged.
-- Proxies from tokenless 0.11 or earlier ignore the header. Through one
-  of them, tied requests are still refused, and a request that doesn't tie uses the
-  most specific rule even when the header names another: a `GET /user`
-  naming the work rule (`/*`) goes out with the personal rule's (`/user`)
-  credential. The proxy's version isn't visible from inside a session, so
+  holds. On a host it intercepts, a proxy later than 0.11 removes the
+  header before the request leaves; a host no rule covers can be
+  tunnelled unread, and then gets the header unchanged.
+- Proxies from tokenless 0.11 or earlier ignore the header and forward it
+  to the service. Through one of them, tied requests are still refused,
+  and a request that doesn't tie uses the most specific rule even when the
+  header names another: a `GET /user` naming the work rule (`/*`) goes out
+  with the personal rule's (`/user`) credential. The proxy's version isn't visible from inside a session, so
   when the user isn't sure every proxy is upgraded, ask for a bundle with
   one account instead.
 - Pick the account the user asked for, by the service name `session info`
