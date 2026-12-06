@@ -45,17 +45,29 @@ Two services can share a host and paths, such as a work and a personal
 GitHub. Give each its own bundle when a job needs one account. When one
 session holds both, every request to that host ties, and a request names
 the one to use in a `Tokenless-Rule` header holding the rule's id
-(`tokenless session info` shows it):
+(`tokenless session info` shows it). Each service is its own rule, so an
+account's API and Git services have different ids: GitHub's API service
+covers `api.github.com`, and its Git service `github.com`.
 
 ```sh
-curl -H "Tokenless-Rule: <rule id>" https://api.github.com/user
-git -c http.extraHeader="Tokenless-Rule: <rule id>" fetch
+curl -H "Tokenless-Rule: <api rule id>" https://api.github.com/user
+git -c http.extraHeader="Tokenless-Rule: <git rule id>" fetch
 ```
 
 The request then uses that rule or is refused, never another. The header
 chooses only among rules the session holds, within what each allows, so it
-grants nothing; the proxy removes it before the request leaves, and the
-audit event records that the request named its rule.
+grants nothing. On a host the proxy intercepts, it removes the header
+before the request leaves, and the audit event, whether the request is
+sent or refused, records that the request named its rule. A host no rule
+covers can be tunnelled unread, and a header sent there then reaches it
+unchanged.
+
+Proxies from tokenless 0.11 or earlier ignore the header. Through one of
+them, tied requests are still refused, and a request that doesn't tie uses the most
+specific rule even when the header names another: a `GET /user` naming the
+work rule (`/*`) is sent with the personal rule's (`/user`) credential.
+Upgrade every proxy that serves the session before relying on
+`Tokenless-Rule`.
 
 ## Access bundle
 

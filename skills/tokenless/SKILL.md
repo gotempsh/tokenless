@@ -225,18 +225,30 @@ A session can hold two services on the same host, such as a work and a
 personal GitHub. When both allow a request equally, the proxy refuses it
 (403 `rules <a> and <b> in this session both allow ...`) rather than pick
 one. Name the one to use with the `Tokenless-Rule` header, set to its
-`rule:` id from `session info` (`services[].rule_id` with `--json`):
+`rule:` id from `session info` (`services[].rule_id` with `--json`). Each
+service has its own rule, so an account's API and Git services have
+different ids: GitHub's API service covers `api.github.com` and
+`uploads.github.com`, its Git service `github.com`.
 
 ```sh
-curl -H "Tokenless-Rule: $PERSONAL_RULE" https://api.github.com/user
-gh api -H "Tokenless-Rule: $PERSONAL_RULE" /user
-git -c http.extraHeader="Tokenless-Rule: $PERSONAL_RULE" clone https://github.com/acme/widgets.git
+curl -H "Tokenless-Rule: $PERSONAL_API_RULE" https://api.github.com/user
+gh api -H "Tokenless-Rule: $PERSONAL_API_RULE" /user
+git -c http.extraHeader="Tokenless-Rule: $PERSONAL_GIT_RULE" clone https://github.com/acme/widgets.git
 ```
 
 - The request then uses that rule's credential, or is refused when that
-  rule doesn't allow it; the proxy never falls back to another service.
-  It can only pick a rule your session already holds, and it removes the
-  header before the request leaves.
+  rule doesn't cover the host, method and path; the proxy never falls
+  back to another service. It can only pick a rule your session already
+  holds. On a host it intercepts, it removes the header before the
+  request leaves; a host no rule covers can be tunnelled unread, and then
+  gets the header unchanged.
+- Proxies from tokenless 0.11 or earlier ignore the header. Through one
+  of them, tied requests are still refused, and a request that doesn't tie uses the
+  most specific rule even when the header names another: a `GET /user`
+  naming the work rule (`/*`) goes out with the personal rule's (`/user`)
+  credential. The proxy's version isn't visible from inside a session, so
+  when the user isn't sure every proxy is upgraded, ask for a bundle with
+  one account instead.
 - Pick the account the user asked for, by the service name `session info`
   shows. When it's unclear which one a task should use, ask; don't try
   one and then the other.
