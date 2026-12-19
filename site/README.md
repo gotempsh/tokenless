@@ -41,25 +41,46 @@ Draw a diagram as a ` ```mermaid ` block with an `accTitle` and
 `accDescr`, never as box-drawing text; `bun run test` fails on one. GitHub
 draws the same block, and a page's Markdown keeps it as written.
 
-To check the image as it is deployed:
+The image holds only the files, in `/site`; it has no web server. To
+check them as CI does:
 
 ```sh
 docker build -t tokenless-site site
-docker run --rm -p 127.0.0.1:8080:8080 tokenless-site
-site/check.sh http://127.0.0.1:8080
+container=$(docker create tokenless-site /none)
+docker cp "$container:/site" site-out && docker rm "$container"
+site/check-files.sh site-out
 ```
 
-`check.sh` checks the pages, headers, Markdown and redirects, as CI does.
+`check.sh` checks a deployed site: its pages, headers, Markdown and
+redirects (`site/check.sh https://<the site's domain>`).
 
 ## Deploy on Temps
 
-The `Dockerfile` here builds everything and serves it with Caddy on port
-8080, so the site deploys as an ordinary Temps project:
+Temps serves the site as static files: it builds the `Dockerfile`, takes
+`/site` out of the image and serves it, with no container running. Clean
+addresses (`/install` for `install.html`), the 404 page, long-lived caching
+of `/_next/static/` and the content types of `.md` and `install.sh` come
+with Temps' static hosting.
 
-1. Create a project from the repository, with **directory** `site` and the
-   **Dockerfile** preset. The port is read from `EXPOSE 8080`.
-2. Add the site's domain to the project. Temps terminates TLS.
-3. Deploy on pushes to `main`.
+1. Create a project from the repository with the **Dockerfile** preset,
+   **directory** `site`, and under **Build configuration**, **Serve as a
+   static site** set to `/site` (`staticOutputDir` in the preset config).
+2. Under the project's security settings, set the headers **X-Frame-Options**
+   `DENY` and **Referrer-Policy** `strict-origin-when-cross-origin`. Temps
+   sends `X-Content-Type-Options: nosniff` on every static file.
+3. Add the redirects as edge rules, each a 308, in this order:
+
+   | Path | Redirects to |
+   |---|---|
+   | `/.md` | `/index.md` |
+   | `/introduction`, `/introduction.html`, `/docs/introduction.html` | `/` |
+   | `/docs/<page>.html`, for each page the site had under `/docs/` (`install`, `quickstart`, `terminal`, `concepts`, `agents`, `placeholders`, `mcp`, `automation`, `embedding`, `deploy`, `settings`, `security`, `cli`) | `/<page>` |
+   | `/docs` and anything under `/docs/` | `/` |
+
+   The last rule names no part of the request in its target, so no
+   `/docs/...` path can redirect off the site.
+4. Add the site's domain to the project. Temps terminates TLS.
+5. Deploy, then run `site/check.sh` against the domain.
 
 ## GitHub Pages
 
@@ -74,7 +95,7 @@ folder of navigation data next to every page, which would shadow a
 `<page>.html`. Pages has no rewrites or redirects:
 the build writes each page's Markdown to `/<page>.md` as a file
 (`docs/scripts/markdown-files.mjs`), and old `/docs/<page>.html` links
-only redirect on the Caddy deployment.
+only redirect on the Temps deployment.
 
 To try a base-path build locally:
 

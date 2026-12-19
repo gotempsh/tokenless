@@ -38,6 +38,8 @@ for (const name of ['site', 'My Projects ü #1']) {
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(0);
     expect(await readFile(join(dir, 'out', 'index.md'), 'utf8')).toBe('# tokenless\n');
+    // The home page was the introduction page.
+    expect(await readFile(join(dir, 'out', 'introduction.md'), 'utf8')).toBe('# tokenless\n');
     expect(await readFile(join(dir, 'out', 'install.md'), 'utf8')).toBe('# Install\n');
     // A page in a folder.
     expect(await readFile(join(dir, 'out', 'console', 'vaults.md'), 'utf8')).toBe('# Vaults\n');

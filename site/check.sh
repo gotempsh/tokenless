@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: 2026 tokenless contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-# Checks a running website image: its pages, its 404, the headers on both,
+# Checks the deployed website: its pages, its 404, the headers on both,
 # each page's Markdown for agents, and the redirects from the old /docs/
-# paths, which must never lead off the site.
-# Usage: site/check.sh http://127.0.0.1:8080
+# paths, which must never lead off the site. The headers and redirects are
+# the Temps project's settings (README.md), so run it after changing them.
+# check-files.sh checks the files themselves, as CI does.
+# Usage: site/check.sh https://tokenless.example
 set -eu
 
 base=${1:?usage: site/check.sh <base URL>}
@@ -50,6 +52,20 @@ type() {
 		failed=1
 		;;
 	esac
+}
+
+# uncached <path>: the response's Cache-Control is no-cache or no-store.
+uncached() {
+	got=$(curl -s --path-as-is -o /dev/null -D - "$base$1" | tr -d '\r' | grep -i '^cache-control:' || true)
+	case "$got" in
+	*immutable*) ;;
+	*no-cache* | *no-store*)
+		echo "ok   $1 $got"
+		return
+		;;
+	esac
+	echo "FAIL $1: got '$got', want no-cache or no-store"
+	failed=1
 }
 
 # cache <path> <text>: the response's Cache-Control contains it, and a
@@ -102,22 +118,21 @@ type /install.md text/markdown
 body /install.md '# Install'
 expect /index.md 200
 body /index.md 'Set up tokenless on this machine'
-# llms.txt lists the home page as /, so /.md is its Markdown too.
-expect /.md 200
-type /.md text/markdown
-body /.md 'Set up tokenless on this machine'
+# llms.txt lists the home page as /, so /.md leads to its Markdown too.
+expect /.md 308 /index.md
 expect /introduction.md 200
+type /introduction.md text/markdown
 type /llms.txt text/plain
 body /llms.txt '[Quickstart](/quickstart)'
 body /llms-full.txt '# Concepts'
-type /api/search application/json
+expect /api/search 200
 type /install.sh text/plain
 
 # Built files never change, so they are cached for good; a missing one
 # must not be.
 asset=$(curl -s "$base/" | grep -oE '/_next/static/[^"]+\.js' | head -n 1)
 cache "$asset" immutable
-cache /_next/static/chunks/no-such-chunk.js no-cache
+uncached /_next/static/chunks/no-such-chunk.js
 type /_next/static/chunks/no-such-chunk.js text/html
 
 # The introduction was its own page before it became the home page.
