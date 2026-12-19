@@ -113,12 +113,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Lint the install script and the website check
-        run: shellcheck site/install.sh site/check.sh
+      - name: Lint the install script and the website checks
+        run: shellcheck site/install.sh site/check.sh site/check-files.sh
       - name: Build the website image
         run: docker build --tag tokenless-site site
-      - name: Check its pages, headers and redirects
+      # The image only holds files: Temps serves its /site directly, so
+      # check what it would serve.
+      - name: Check its pages, 404 and Markdown
         run: |
-          docker run --detach --rm --name tokenless-site --publish 8080:8080 tokenless-site
-          for _ in $(seq 20); do curl -fs -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
-          site/check.sh http://127.0.0.1:8080
+          container=$(docker create tokenless-site /none)
+          docker cp "$container:/site" site-out
+          docker rm "$container"
+          site/check-files.sh site-out
