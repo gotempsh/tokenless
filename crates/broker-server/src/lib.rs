@@ -11,6 +11,7 @@ pub mod launcher;
 pub mod local_proxy;
 pub mod node_api;
 pub mod oidc_transport;
+pub mod outbound_tls;
 pub mod probe;
 pub mod root_key;
 pub mod store;

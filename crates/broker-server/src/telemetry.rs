@@ -35,6 +35,7 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::Resource;
 use tokenless_dataplane::metrics::Metrics;
+use tokenless_dataplane::tls::UpstreamTls;
 use tracing_subscriber::filter::{filter_fn, FilterExt};
 use tracing_subscriber::{EnvFilter, Layer};
 
@@ -641,9 +642,10 @@ impl FailureLog {
     }
 }
 
-/// The collector's certificate is checked against the public web PKI and
-/// the CAs in `OTEL_EXPORTER_OTLP_CERTIFICATE`.
-fn exporter_tls(settings: &Settings) -> Result<rustls::ClientConfig, TelemetryError> {
+/// The collector's certificate is checked against the bundled public
+/// roots, the operating system's trust store and the CAs in
+/// `OTEL_EXPORTER_OTLP_CERTIFICATE`.
+fn exporter_tls(settings: &Settings) -> Result<UpstreamTls, TelemetryError> {
     let mut roots = Vec::new();
     if let Some(path) = &settings.certificate {
         let pem = std::fs::read_to_string(path).map_err(|source| TelemetryError::Certificate {
@@ -656,12 +658,14 @@ fn exporter_tls(settings: &Settings) -> Result<rustls::ClientConfig, TelemetryEr
             }
         })?;
     }
-    let tls = tokenless_dataplane::tls::upstream_client_config(true, &roots).map_err(|e| {
-        TelemetryError::Tls {
-            reason: e.to_string(),
-        }
+    let tls = crate::outbound_tls::tls_config(
+        "OpenTelemetry exporter",
+        &crate::outbound_tls::trust(&roots),
+    )
+    .map_err(|e| TelemetryError::Tls {
+        reason: e.source.to_string(),
     })?;
-    Ok((*tls).clone())
+    Ok(tls)
 }
 
 impl OtlpHttp {
@@ -669,12 +673,11 @@ impl OtlpHttp {
     /// `timeout` each.
     fn new(
         runtime: tokio::runtime::Handle,
-        tls: &rustls::ClientConfig,
+        tls: &UpstreamTls,
         timeout: Duration,
         signal: &'static str,
     ) -> Result<Self, TelemetryError> {
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls(tls.clone())
+        let http = crate::outbound_tls::client_builder_from(tls)
             .timeout(timeout)
             .connect_timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())

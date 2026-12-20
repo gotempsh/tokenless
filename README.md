@@ -374,6 +374,15 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/vaults/<vault-id>/sessions \
 - Validation requests to a self-hosted service with a private CA need
   `--validation-ca ca.pem` (repeatable). If the service is on a private
   address, also allow that range under **Settings → Egress to private addresses**.
+- What is trusted for TLS: every binary carries the Mozilla root set. The
+  CLI, single sign-on, audit webhooks, OpenTelemetry export and `update`
+  also trust the operating system's trust store, so a management API
+  behind a CA your machine trusts just works. The proxy (`node run`) and
+  credential tests do not, because they inject credentials and any process
+  running as the same user could add a root to that store. Give a proxy an
+  self-hosted service's CA with `node run --upstream-ca ca.pem`, or, only where
+  nothing untrusted runs as the proxy's user, `--trust-os-roots`. See
+  [Deploy → Certificates and private CAs](site/docs/content/deploy.mdx#certificates-and-private-cas).
 - Use `--node-listen` and `--node-api-name` to expose the node API on a
   private address.
 - Keep the proxy listener (`node run --listen`, or `serve --proxy-listen`

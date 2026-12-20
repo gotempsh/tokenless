@@ -3,8 +3,9 @@
 
 //! HTTPS to identity providers, for single sign-on.
 //!
-//! It trusts what credential validation trusts (the public web PKI unless
-//! turned off, plus the extra CAs given), follows no redirects, gives up
+//! It trusts the bundled public roots (unless turned off), the operating
+//! system's trust store and the extra CAs given (see
+//! [`crate::outbound_tls`]), follows no redirects, gives up
 //! after [`TIMEOUT`] and reads at most [`MAX_BODY`] of a reply. Providers
 //! are named by an admin and are often on the internal network, so the
 //! egress policy for agents' traffic does not apply here.
@@ -14,9 +15,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rustls::pki_types::CertificateDer;
 use tokenless_control::service::sso::oidc::{HttpReply, OidcTransport, TransportError};
+use tokenless_dataplane::tls::UpstreamTrust;
 use url::Url;
 
 use crate::error::ServerError;
+use crate::outbound_tls;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -30,13 +33,15 @@ impl HttpOidcTransport {
         use_public_roots: bool,
         extra_roots: &[CertificateDer<'static>],
     ) -> Result<Self, ServerError> {
-        let tls = tokenless_dataplane::tls::upstream_client_config(use_public_roots, extra_roots)
+        let trust = UpstreamTrust {
+            public_roots: use_public_roots,
+            ..outbound_tls::trust(extra_roots)
+        };
+        let http = outbound_tls::client_builder("identity provider client", &trust)
             .map_err(|e| ServerError::Tls {
-            listener: "identity provider client".into(),
-            reason: e.to_string(),
-        })?;
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls((*tls).clone())
+                listener: "identity provider client".into(),
+                reason: e.source.to_string(),
+            })?
             .timeout(TIMEOUT)
             .connect_timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

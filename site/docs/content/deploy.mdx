@@ -84,7 +84,10 @@ private network. The proxy refuses traffic once its policy lease lapses
 the control plane fails closed.
 
 For upstreams with a private CA, pass `--upstream-ca ca.pem` (repeatable).
-`--no-public-roots` trusts only those.
+`--no-public-roots` trusts only those. The proxy does not trust the
+operating system's trust store unless you start it with
+`--trust-os-roots`; see [Certificates and private CAs](#certificates-and-private-cas)
+for why.
 
 On Ctrl-C or `SIGTERM` (what systemd and Docker send to stop it) the
 proxy stops taking new connections and gives open tunnels `--drain-secs`
@@ -93,6 +96,64 @@ once. It logs a warning if it had to cut traffic or could not ship audit
 events. Keep the stop timeout above the drain time: systemd waits 90
 seconds, Docker only 10, so give a proxy container
 `stop_grace_period: 40s` or a shorter `--drain-secs`.
+
+## Certificates and private CAs
+
+Every tokenless binary carries the Mozilla root set, so public services
+work with no setup. What else is trusted depends on what the connection
+carries:
+
+| Connection | Trusts | To add a private CA |
+|---|---|---|
+| The CLI to the console and management API (`login`, `run`, `service`, …) | Bundled roots and the OS trust store | Install it in the OS trust store |
+| Single sign-on and audit webhooks, from `serve` | Bundled roots, the OS trust store and `--validation-ca` | Either |
+| OpenTelemetry export | Bundled roots, the OS trust store and `OTEL_EXPORTER_OTLP_CERTIFICATE` | Either |
+| `tokenless update` downloads | Bundled roots, the OS trust store and `--download-ca` | Either |
+| Credential tests, from `serve` | Bundled roots and `--validation-ca` | `--validation-ca` |
+| A proxy to upstream services (`node run`) | Bundled roots (unless `--no-public-roots`) and `--upstream-ca`; the OS trust store only with `--trust-os-roots` | `--upstream-ca` |
+| The built-in proxy of `serve` | Bundled roots | Run a proxy with `node run` instead |
+| A proxy to the node API | The node CA only | Not configurable |
+
+The OS trust store is the system keychain plus the admin and user trust
+settings on macOS, and the system CA bundle (such as
+`/etc/ssl/certs/ca-certificates.crt`) on Linux. When `SSL_CERT_FILE` or
+`SSL_CERT_DIR` is set, those are read instead. If the store can't be
+read, tokenless logs a warning and carries on with the bundled roots. A
+root the OS store distrusts is still trusted when it is in the bundled set:
+the store can only add trust.
+
+### Why the proxy leaves the OS store out
+
+A proxy decides whether an upstream is genuine before it injects a
+credential. If it trusted the OS store, any process running as the
+proxy's user could add a root there and receive the credentials the proxy
+injects. On macOS, user trust settings need no admin password, and
+`SSL_CERT_FILE` needs only an environment variable. That includes an agent
+on the same machine, which tokenless exists to keep from ever holding a
+key. Credential tests send the stored credential too, so they leave it out
+for the same reason. The other connections carry no stored credential.
+
+### Reaching a service behind a private CA
+
+Give the proxy that one CA:
+
+```sh
+tokenless node run --state /var/lib/tokenless/node.json \
+  --upstream-ca /etc/tokenless/private-ca.pem
+```
+
+Pass the same file to `serve --validation-ca` so the service's credential
+test trusts it. If the service is on a private address, also allow that
+range under
+[Settings → Egress to private addresses](./settings.mdx#private-addresses).
+
+If you can't name the CA, for example because a TLS-inspecting proxy re-signs
+every upstream with a root your IT department installs, start the proxy
+with `--trust-os-roots`. Do it only where nothing untrusted runs as the
+proxy's user: run the proxy as its own user, not as the user agents run
+as. At start it logs how many roots it read from the store
+(`os_roots`), and embedders see the same count in the data plane's
+status (`upstream_trust.os_roots`).
 
 ## systemd
 

@@ -779,18 +779,20 @@ fn normalise(server: &str) -> Result<String, LauncherError> {
 pub const USER_AGENT: &str = concat!("tokenless/", env!("CARGO_PKG_VERSION"));
 
 fn http_client(base: &str) -> Result<reqwest::Client, LauncherError> {
-    reqwest::Client::builder()
+    let fail = |reason: String| LauncherError::Http {
+        operation: "building the HTTP client",
+        url: base.to_string(),
+        reason,
+    };
+    crate::outbound_tls::client_builder("management API client", &crate::outbound_tls::trust(&[]))
+        .map_err(|e| fail(e.source.to_string()))?
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .no_proxy()
         .build()
-        .map_err(|e| LauncherError::Http {
-            operation: "building the HTTP client",
-            url: base.to_string(),
-            reason: e.to_string(),
-        })
+        .map_err(|e| fail(e.to_string()))
 }
 
 /// A one-time token that enrols a proxy.
@@ -1711,11 +1713,15 @@ impl<'p> ConsoleClient<'p> {
 /// since the check is not signed in. The error says why it does not.
 pub async fn probe(server: &str) -> Result<String, String> {
     let base = normalise(server).map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .no_proxy()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::outbound_tls::client_builder(
+        "management API client",
+        &crate::outbound_tls::trust(&[]),
+    )
+    .map_err(|e| e.to_string())?
+    .timeout(Duration::from_secs(5))
+    .no_proxy()
+    .build()
+    .map_err(|e| e.to_string())?;
     client
         .get(format!("{base}/api/v1/auth/me"))
         .send()
