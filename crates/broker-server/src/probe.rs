@@ -9,6 +9,12 @@
 //! goes to a checked address, so a second DNS answer cannot redirect it.
 //! Redirects are not followed and the response body is never read: only
 //! the status line matters. The whole exchange has one deadline.
+//!
+//! A test sends the stored credential, so like the proxy it trusts the
+//! bundled public roots and `--validation-ca` only, never the operating
+//! system's trust store: any process running as the server's user could
+//! add a root there and receive the credential. See
+//! [`crate::outbound_tls`].
 
 use std::sync::Arc;
 use std::time::Duration;

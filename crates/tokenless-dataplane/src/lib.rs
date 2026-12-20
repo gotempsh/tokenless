@@ -41,6 +41,8 @@ pub mod upstream;
 mod git_tests;
 #[cfg(test)]
 pub(crate) mod testing;
+#[cfg(test)]
+mod upstream_trust_tests;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -84,10 +86,17 @@ pub struct DataPlaneConfig {
     /// MCP gateway listener (plain HTTP, session token in `Authorization`).
     /// Off by default here; `node run` turns it on at 127.0.0.1:3129.
     pub mcp_listen: Option<SocketAddr>,
-    /// Trust the Mozilla root set for upstream TLS.
+    /// Trust the Mozilla root set bundled in the binary for upstream TLS.
     pub use_public_roots: bool,
     /// Extra upstream roots (e.g. an internal CA for a self-hosted service).
     pub extra_upstream_roots: Vec<CertificateDer<'static>>,
+    /// Also trust the operating system's trust store for upstream TLS.
+    /// `None`, the default, never reads it: the proxy decides whether an
+    /// upstream is genuine before it injects a credential, and any process
+    /// running as the proxy's user can add a root to that store. Prefer
+    /// [`extra_upstream_roots`](Self::extra_upstream_roots); see
+    /// [`tls::UpstreamTrust`].
+    pub upstream_os_roots: Option<tls::OsTrustStore>,
     pub audit_capacity: usize,
     pub audit_batch_max: usize,
     pub audit_flush_interval: Duration,
@@ -106,6 +115,7 @@ impl Default for DataPlaneConfig {
             mcp_listen: None,
             use_public_roots: true,
             extra_upstream_roots: Vec::new(),
+            upstream_os_roots: None,
             audit_capacity: 4096,
             audit_batch_max: 256,
             audit_flush_interval: Duration::from_millis(500),
@@ -113,6 +123,38 @@ impl Default for DataPlaneConfig {
             max_connections: 4096,
             state_path: None,
         }
+    }
+}
+
+/// Says at start what upstream TLS trusts, and loudly when the OS trust
+/// store is part of it.
+fn log_upstream_trust(upstream: &tls::UpstreamTls) {
+    let trust = upstream.trust;
+    match trust.os_roots {
+        None => info!(
+            public_roots = trust.public_roots,
+            extra_roots = trust.extra_roots,
+            os_trust_store = false,
+            "upstream TLS trust"
+        ),
+        Some(os_roots) => {
+            info!(
+                public_roots = trust.public_roots,
+                extra_roots = trust.extra_roots,
+                os_trust_store = true,
+                os_roots,
+                "upstream TLS also trusts the operating system's trust store, as configured: a root anyone adds to it can receive the credentials this proxy injects"
+            );
+            if os_roots == 0 {
+                warn!("no usable root was read from the operating system's trust store");
+            }
+        }
+    }
+    if !upstream.os_errors.is_empty() {
+        warn!(
+            errors = ?upstream.os_errors,
+            "could not read all of the operating system's trust store; upstream TLS trusts the roots that could be read"
+        );
     }
 }
 
@@ -199,6 +241,12 @@ impl DataPlane {
             warn!(%local_addr, "proxy listener is not on loopback; make sure it is only reachable on a private network");
         }
         let max_connections = config.max_connections.max(1);
+        let upstream = tls::upstream_tls(&tls::UpstreamTrust {
+            public_roots: config.use_public_roots,
+            os_roots: config.upstream_os_roots.clone(),
+            extra_roots: config.extra_upstream_roots.clone(),
+        })?;
+        log_upstream_trust(&upstream);
         let shared = Arc::new(ProxyShared {
             node: node_id,
             connections: Arc::new(Semaphore::new(max_connections)),
@@ -208,10 +256,8 @@ impl DataPlane {
             snapshot_changed: snapshot_changed.clone(),
             audit,
             metrics: metrics.clone(),
-            upstream_tls: tls::upstream_client_config(
-                config.use_public_roots,
-                &config.extra_upstream_roots,
-            )?,
+            upstream_tls: upstream.config,
+            upstream_trust: upstream.trust,
             connect_timeout: config.connect_timeout,
             node_id: node_id.to_string(),
             bindings: std::sync::Mutex::new(Vec::new()),
@@ -406,6 +452,11 @@ impl DataPlane {
 
     pub fn metrics(&self) -> Arc<Metrics> {
         self.metrics.clone()
+    }
+
+    /// What upstream TLS trusts: how many bundled, explicit and OS roots.
+    pub fn upstream_trust(&self) -> tls::TrustSummary {
+        self.shared.upstream_trust
     }
 
     /// The snapshot in force, its lease and every binding's sessions and

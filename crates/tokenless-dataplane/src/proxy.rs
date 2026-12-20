@@ -93,6 +93,8 @@ pub struct ProxyShared {
     pub audit: AuditPipeline,
     pub metrics: Arc<Metrics>,
     pub upstream_tls: Arc<ClientConfig>,
+    /// What `upstream_tls` trusts, for the status.
+    pub upstream_trust: crate::tls::TrustSummary,
     pub connect_timeout: Duration,
     pub node_id: String,
     /// Bindings made on this data plane, for [`crate::DataPlane::status`].

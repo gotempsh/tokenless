@@ -126,18 +126,23 @@ impl ApiClient {
                 "--server '{base}' must start with http:// or https://"
             )));
         }
-        let http = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            // The launcher talks to the broker directly, never through the
-            // proxy it is about to configure for the agent.
-            .no_proxy()
-            .build()
-            .map_err(|e| LauncherError::Http {
-                operation: "building the HTTP client",
-                url: base.clone(),
-                reason: e.to_string(),
-            })?;
+        let fail = |reason: String| LauncherError::Http {
+            operation: "building the HTTP client",
+            url: base.clone(),
+            reason,
+        };
+        let http = crate::outbound_tls::client_builder(
+            "management API client",
+            &crate::outbound_tls::trust(&[]),
+        )
+        .map_err(|e| fail(e.source.to_string()))?
+        .timeout(TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
+        // The launcher talks to the broker directly, never through the
+        // proxy it is about to configure for the agent.
+        .no_proxy()
+        .build()
+        .map_err(|e| fail(e.to_string()))?;
         Ok(Self {
             http,
             base,

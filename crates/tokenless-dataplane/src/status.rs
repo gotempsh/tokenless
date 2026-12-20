@@ -24,6 +24,7 @@ use tokio::time::sleep_until;
 use crate::binding::BindingState;
 use crate::proxy::{session_rules, ProxyShared};
 use crate::state::ActiveSnapshot;
+use crate::tls::TrustSummary;
 
 /// Why something cannot carry traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -110,6 +111,9 @@ pub struct Status {
     pub problem: Option<NotReady>,
     pub open_connections: usize,
     pub max_connections: usize,
+    /// What upstream TLS trusts, fixed at start: whether the OS trust store
+    /// was opted into, and how many roots each source gave.
+    pub upstream_trust: TrustSummary,
     pub bindings: Vec<BindingStatus>,
 }
 
@@ -215,6 +219,7 @@ pub(crate) fn status(shared: &ProxyShared) -> Status {
         problem,
         open_connections: shared.max_connections - shared.connections.available_permits(),
         max_connections: shared.max_connections,
+        upstream_trust: shared.upstream_trust,
         bindings,
     }
 }

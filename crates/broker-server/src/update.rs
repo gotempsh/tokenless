@@ -274,15 +274,18 @@ impl Http {
             roots = tokenless_dataplane::tls::certs_from_pem(&shown, &pem)
                 .map_err(|e| fail(e.to_string()))?;
         }
-        let tls = tokenless_dataplane::tls::upstream_client_config(true, &roots).map_err(|e| {
-            UpdateError::Download {
-                url: opts.github.clone(),
-                reason: e.to_string(),
-            }
-        })?;
+        // The OS trust store too, as for the CLI's other clients, so a
+        // TLS-inspecting proxy the machine trusts works without
+        // --download-ca. SHA256SUMS comes over the same connection, so
+        // only cosign's signature check (--require-signature to insist on
+        // it) holds whatever TLS trusts.
+        let trust = crate::outbound_tls::trust(&roots);
         let build = |redirect| {
-            reqwest::Client::builder()
-                .use_preconfigured_tls((*tls).clone())
+            crate::outbound_tls::client_builder("download client", &trust)
+                .map_err(|e| UpdateError::Download {
+                    url: opts.github.clone(),
+                    reason: e.source.to_string(),
+                })?
                 // Only an explicit mirror (or a test server) may be plain
                 // HTTP; the checksums come from the same place.
                 .https_only(!plain_http)

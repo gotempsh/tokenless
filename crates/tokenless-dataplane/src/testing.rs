@@ -70,6 +70,26 @@ pub async fn running_with(
     ttl_secs: u64,
     shipper: Arc<dyn AuditShipper>,
 ) -> Running {
+    let config = DataPlaneConfig {
+        use_public_roots: false,
+        extra_upstream_roots: upstream_roots,
+        ..DataPlaneConfig::default()
+    };
+    running_configured(host, config, ttl_secs, shipper).await
+}
+
+/// A data plane like [`running`] started from `config`, whose listeners
+/// are replaced with ephemeral loopback ones: for tests of what it trusts.
+pub async fn running_with_config(host: &str, config: DataPlaneConfig) -> Running {
+    running_configured(host, config, 600, Arc::new(Discard)).await
+}
+
+async fn running_configured(
+    host: &str,
+    config: DataPlaneConfig,
+    ttl_secs: u64,
+    shipper: Arc<dyn AuditShipper>,
+) -> Running {
     let f = Fixture::new();
     let keys = NodeKeys {
         node_id: f.keys.node_id,
@@ -79,9 +99,7 @@ pub async fn running_with(
     let config = DataPlaneConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         mcp_listen: Some("127.0.0.1:0".parse().unwrap()),
-        use_public_roots: false,
-        extra_upstream_roots: upstream_roots,
-        ..DataPlaneConfig::default()
+        ..config
     };
     let (dp, installer) = DataPlane::start_embedded(config, keys, shipper)
         .await

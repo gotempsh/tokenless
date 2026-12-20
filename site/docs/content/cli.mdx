@@ -461,6 +461,7 @@ tokenless tripwire add --kind github --name laptop --vault work >> .env.local
 | `--metrics-listen` | | Prometheus metrics |
 | `--upstream-ca` | | Extra CAs for upstream TLS (repeatable) |
 | `--no-public-roots` | | Trust only `--upstream-ca` |
+| `--trust-os-roots` | | Also trust the operating system's trust store for upstream TLS. Off by default: any process running as the proxy's user can add a root there and then receive the credentials it injects. Prefer `--upstream-ca`; see [Deploy → Certificates and private CAs](./deploy.mdx#certificates-and-private-cas) |
 | `--drain-secs` | `30` | On Ctrl-C or SIGTERM, how long open tunnels get to finish before they are cut |
 
 `node run` sends its logs and metrics to OpenTelemetry when

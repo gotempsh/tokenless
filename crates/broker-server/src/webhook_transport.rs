@@ -3,8 +3,9 @@
 
 //! HTTPS to the webhook receivers audit events are sent to.
 //!
-//! It trusts what credential validation trusts (the public web PKI unless
-//! turned off, plus the extra CAs given), follows no redirects, gives up
+//! It trusts the bundled public roots (unless turned off), the operating
+//! system's trust store and the extra CAs given (see
+//! [`crate::outbound_tls`]), follows no redirects, gives up
 //! after [`TIMEOUT`], and reads at most [`MAX_REPLY`] of a reply before
 //! dropping the connection: only the status matters. Receivers are named by
 //! an admin and are often on the internal network (a SIEM), so the egress
@@ -15,8 +16,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rustls::pki_types::CertificateDer;
 use tokenless_control::service::audit_export::{WebhookError, WebhookRequest, WebhookTransport};
+use tokenless_dataplane::tls::UpstreamTrust;
 
 use crate::error::ServerError;
+use crate::outbound_tls;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_REPLY: usize = 64 * 1024;
@@ -34,10 +37,12 @@ impl HttpWebhookTransport {
             listener: "audit webhook client".into(),
             reason,
         };
-        let tls = tokenless_dataplane::tls::upstream_client_config(use_public_roots, extra_roots)
-            .map_err(|e| fail(e.to_string()))?;
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls((*tls).clone())
+        let trust = UpstreamTrust {
+            public_roots: use_public_roots,
+            ..outbound_tls::trust(extra_roots)
+        };
+        let http = outbound_tls::client_builder("audit webhook client", &trust)
+            .map_err(|e| fail(e.source.to_string()))?
             .timeout(TIMEOUT)
             .connect_timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

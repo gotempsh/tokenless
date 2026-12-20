@@ -1146,6 +1146,17 @@ enum NodeCommand {
         /// Do not trust the public web PKI roots for upstreams.
         #[arg(long)]
         no_public_roots: bool,
+        /// Also trust the operating system's trust store for upstream TLS
+        /// (on macOS the system keychain and the admin and user trust
+        /// settings, on Linux the system bundle, or SSL_CERT_FILE and
+        /// SSL_CERT_DIR when set). Off by default because the proxy decides
+        /// an upstream is genuine before it injects a credential, and any
+        /// process running as this user can add a root to that store
+        /// (user trust settings need no admin, the variables even less),
+        /// then receive the credentials the proxy injects. Prefer
+        /// --upstream-ca with the one CA you need.
+        #[arg(long)]
+        trust_os_roots: bool,
         /// On Ctrl-C or SIGTERM, seconds open tunnels get to finish before
         /// they are cut. A second signal cuts them at once.
         #[arg(long, default_value_t = 30)]
@@ -1823,6 +1834,7 @@ async fn node(command: NodeCommand, telemetry: &Telemetry) -> Result<Stopped, Cl
             no_mcp_gateway,
             upstream_ca,
             no_public_roots,
+            trust_os_roots,
             drain_secs,
         } => {
             let identity = NodeIdentity::load(&state)?;
@@ -1833,6 +1845,8 @@ async fn node(command: NodeCommand, telemetry: &Telemetry) -> Result<Stopped, Cl
                 mcp_listen: (!no_mcp_gateway).then_some(mcp_listen),
                 use_public_roots: !no_public_roots,
                 extra_upstream_roots: extra,
+                upstream_os_roots: trust_os_roots
+                    .then_some(tokenless_dataplane::tls::OsTrustStore::System),
                 state_path: Some(state),
                 ..DataPlaneConfig::default()
             };
