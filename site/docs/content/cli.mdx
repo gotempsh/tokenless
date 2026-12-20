@@ -229,6 +229,9 @@ then remove the directory if empty.
 |---|---|---|
 | `--data-dir` | `./data` | SQLite database, and `root.key` when none is supplied |
 | `--root-key-file` | `TOKENLESS_ROOT_KEY_FILE`; or the key itself in `TOKENLESS_ROOT_KEY` | The root key, kept outside the data directory. See [Deploy → The root key](./deploy.mdx#the-root-key) |
+| `--root-key-kms` | `TOKENLESS_ROOT_KEY_KMS` | A root key kept in a KMS instead, such as `ovh-okms://<region host>/<okms id>/<key id>`. See [Deploy → Keep the root key in a KMS](./deploy.mdx#keep-the-root-key-in-a-kms) |
+| `--kms-token-file` | `TOKENLESS_KMS_TOKEN_FILE` | A file holding the KMS bearer token |
+| `--kms-client-cert`, `--kms-client-key` | `TOKENLESS_KMS_CLIENT_CERT`, `TOKENLESS_KMS_CLIENT_KEY` | An access certificate and its key for the KMS, instead of a token |
 | `--database-url` | `sqlite://<data-dir>/broker.db` | |
 | `--api-listen` | `127.0.0.1:8080` | Console and management API |
 | `--api-tls-cert`, `--api-tls-key` | | Serve the API over HTTPS; reloaded on change |

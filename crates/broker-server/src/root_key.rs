@@ -7,9 +7,11 @@
 //! not the root key decrypts nothing.
 //!
 //! It comes from, in order:
-//! 1. `--root-key-file <path>`: 32 raw bytes or base64 text;
-//! 2. `TOKENLESS_ROOT_KEY`: base64 text;
-//! 3. `<data-dir>/root.key`, or `<data-dir>/master.key` from earlier
+//! 1. `--root-key-kms <uri>`: a key that stays in an external KMS (see
+//!    [`crate::kms`]);
+//! 2. `--root-key-file <path>`: 32 raw bytes or base64 text;
+//! 3. `TOKENLESS_ROOT_KEY`: base64 text;
+//! 4. `<data-dir>/root.key`, or `<data-dir>/master.key` from earlier
 //!    versions, generated on first start. The server then warns at every
 //!    start that the key sits next to the data it protects.
 
@@ -19,9 +21,11 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tokenless_control::cipher::AesGcmCipher;
+use tokenless_control::envelope::RootKey as EnvelopeRoot;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+use crate::kms::KmsConfig;
 use crate::ServerError;
 
 /// The file generated in the data directory when no root key is supplied.
@@ -35,6 +39,8 @@ pub enum RootKeyInput {
     File(PathBuf),
     /// Base64, from `TOKENLESS_ROOT_KEY`.
     Value(Zeroizing<String>),
+    /// A key in an external KMS.
+    Kms(KmsConfig),
 }
 
 impl std::fmt::Debug for RootKeyInput {
@@ -42,13 +48,14 @@ impl std::fmt::Debug for RootKeyInput {
         match self {
             Self::File(path) => f.debug_tuple("File").field(path).finish(),
             Self::Value(_) => f.write_str("Value(***)"),
+            Self::Kms(config) => f.debug_tuple("Kms").field(&config.uri).finish(),
         }
     }
 }
 
 /// The root key and where it came from.
 pub struct RootKey {
-    pub key: Zeroizing<[u8; 32]>,
+    pub key: EnvelopeRoot,
     /// Set when the key was read from or created in the data directory.
     pub in_data_dir: Option<PathBuf>,
 }
@@ -93,16 +100,23 @@ fn read(path: &Path) -> Result<Zeroizing<[u8; 32]>, ServerError> {
         std::fs::read(path)
             .map_err(|e| ServerError::io(format!("reading root key {}", path.display()), e))?,
     );
+    warn_if_shared(path, "root key");
+    parse(&path.display().to_string(), &bytes)
+}
+
+/// Warns when a key or credential file can be read by group or others.
+pub(crate) fn warn_if_shared(path: &Path, what: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.permissions().mode() & 0o077 != 0 {
-                warn!(path = %path.display(), "root key is readable by group or others; run chmod 600");
+                warn!(path = %path.display(), file = what, "{what} is readable by group or others; run chmod 600");
             }
         }
     }
-    parse(&path.display().to_string(), &bytes)
+    #[cfg(not(unix))]
+    let _ = (path, what);
 }
 
 /// Base64 text with a newline, as written to key files.
@@ -140,8 +154,11 @@ pub fn resolve(
     match input {
         Some(supplied) => {
             let key = match supplied {
-                RootKeyInput::File(path) => read(path)?,
-                RootKeyInput::Value(value) => parse("TOKENLESS_ROOT_KEY", value.as_bytes())?,
+                RootKeyInput::File(path) => EnvelopeRoot::Local(read(path)?),
+                RootKeyInput::Value(value) => {
+                    EnvelopeRoot::Local(parse("TOKENLESS_ROOT_KEY", value.as_bytes())?)
+                }
+                RootKeyInput::Kms(config) => EnvelopeRoot::External(crate::kms::connect(config)?),
             };
             if let Some(copy) = existing {
                 warn!(
@@ -156,7 +173,7 @@ pub fn resolve(
         }
         None => match existing {
             Some(path) => Ok(RootKey {
-                key: read(&path)?,
+                key: EnvelopeRoot::Local(read(&path)?),
                 in_data_dir: Some(path),
             }),
             None if !empty => Err(ServerError::Config {
@@ -171,7 +188,7 @@ pub fn resolve(
                 write_new(&path, &key)?;
                 info!(path = %path.display(), "generated the root key");
                 Ok(RootKey {
-                    key,
+                    key: EnvelopeRoot::Local(key),
                     in_data_dir: Some(path),
                 })
             }
@@ -182,6 +199,13 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local(root: &RootKey) -> [u8; 32] {
+        match &root.key {
+            EnvelopeRoot::Local(key) => **key,
+            EnvelopeRoot::External(key) => panic!("expected a local key, got {}", key.reference()),
+        }
+    }
 
     #[test]
     fn raw_and_base64_keys_parse() {
@@ -204,18 +228,18 @@ mod tests {
         assert_eq!(generated.in_data_dir.as_deref(), Some(path.as_path()));
         // The next start reads the same one.
         let again = resolve(None, dir.path(), true).unwrap();
-        assert_eq!(*again.key, *generated.key);
+        assert_eq!(local(&again), local(&generated));
 
         let outside = tempfile::tempdir().unwrap();
         let file = outside.path().join("root.key");
         write_new(&file, &[9u8; 32]).unwrap();
         let supplied = resolve(Some(&RootKeyInput::File(file)), dir.path(), false).unwrap();
-        assert_eq!(*supplied.key, [9u8; 32]);
+        assert_eq!(local(&supplied), [9u8; 32]);
         assert!(supplied.in_data_dir.is_none());
 
         let value = RootKeyInput::Value(Zeroizing::new(STANDARD.encode([4u8; 32])));
         assert_eq!(
-            *resolve(Some(&value), dir.path(), false).unwrap().key,
+            local(&resolve(Some(&value), dir.path(), false).unwrap()),
             [4u8; 32]
         );
         assert_eq!(format!("{value:?}"), "Value(***)");
@@ -234,8 +258,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(LEGACY_FILE), [3u8; 32]).unwrap();
         let found = resolve(None, dir.path(), true).unwrap();
-        assert_eq!(*found.key, [3u8; 32]);
+        assert_eq!(local(&found), [3u8; 32]);
         assert!(!dir.path().join(DATA_DIR_FILE).exists());
+    }
+
+    #[test]
+    fn a_kms_key_is_used_instead_of_the_data_directory_key() {
+        let dir = tempfile::tempdir().unwrap();
+        resolve(None, dir.path(), true).unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "pat-123").unwrap();
+        let input = RootKeyInput::Kms(KmsConfig {
+            uri: "ovh-okms://eu-west-rbx.okms.ovh.net/0f6e3f86-1c3c-4a4e-9a51-2f4f0d8a0c11/5b0c1f4e-8d6a-4c55-b1a2-3c4d5e6f7a8b".into(),
+            token_file: Some(token),
+            client_cert: None,
+            client_key: None,
+        });
+        let found = resolve(Some(&input), dir.path(), false).unwrap();
+        assert!(found.in_data_dir.is_none());
+        match found.key {
+            EnvelopeRoot::External(key) => assert!(key.reference().starts_with("ovh-okms://")),
+            EnvelopeRoot::Local(_) => panic!("expected the KMS key"),
+        }
+        assert!(format!("{input:?}").starts_with("Kms(\"ovh-okms://"));
     }
 
     #[cfg(unix)]
