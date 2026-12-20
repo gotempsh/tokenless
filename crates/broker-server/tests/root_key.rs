@@ -14,7 +14,7 @@ use std::sync::Arc;
 use broker_server::launcher::account::{self, SignIn};
 use broker_server::root_key::{write_new, LEGACY_FILE};
 use broker_server::store::SqliteStore;
-use broker_server::{RootKeyInput, Server, ServerConfig};
+use broker_server::{KmsConfig, NewRootKey, RootKeyInput, Server, ServerConfig};
 use tokenless_control::cipher::AesGcmCipher;
 use tokenless_control::model::Page;
 use tokenless_control::probe::DisabledProber;
@@ -138,9 +138,12 @@ async fn a_copy_of_the_data_directory_without_the_root_key_decrypts_nothing() {
 
     // Replacing the key: the old one stops working, the new one opens it all.
     let new_key = keys.path().join("root-2.key");
-    broker_server::rotate_root_key(&config(data.path(), Some(&key)), &new_key)
-        .await
-        .unwrap();
+    broker_server::rotate_root_key(
+        &config(data.path(), Some(&key)),
+        &NewRootKey::File(new_key.clone()),
+    )
+    .await
+    .unwrap();
     assert!(Server::start(config(data.path(), Some(&key)))
         .await
         .is_err());
@@ -158,15 +161,75 @@ async fn a_copy_of_the_data_directory_without_the_root_key_decrypts_nothing() {
     server.shutdown();
 
     // Rotating to a file that exists is refused before anything changes.
-    assert!(
-        broker_server::rotate_root_key(&config(data.path(), Some(&new_key)), &key)
-            .await
-            .is_err()
-    );
+    assert!(broker_server::rotate_root_key(
+        &config(data.path(), Some(&new_key)),
+        &NewRootKey::File(key.clone()),
+    )
+    .await
+    .is_err());
     assert!(Server::start(config(data.path(), Some(&new_key)))
         .await
         .map(|s| s.shutdown())
         .is_ok());
+}
+
+/// A KMS key on a port nothing listens on.
+fn unreachable_kms(dir: &Path) -> KmsConfig {
+    let token = dir.join("kms-token");
+    std::fs::write(&token, "pat-rootKeyTest").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    KmsConfig {
+        uri: format!(
+            "ovh-okms://127.0.0.1:{port}/0f6e3f86-1c3c-4a4e-9a51-2f4f0d8a0c11/5b0c1f4e-8d6a-4c55-b1a2-3c4d5e6f7a8b"
+        ),
+        token_file: Some(token),
+        client_cert: None,
+        client_key: None,
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_kms_changes_nothing_and_says_so() {
+    let keys = tempfile::tempdir().unwrap();
+
+    // A new server whose KMS can't be reached starts with no key at all,
+    // rather than falling back to one in the data directory.
+    let fresh = tempfile::tempdir().unwrap();
+    let mut kms_config = config(fresh.path(), None);
+    kms_config.root_key = Some(RootKeyInput::Kms(unreachable_kms(keys.path())));
+    let err = Server::start(kms_config).await.err().unwrap().to_string();
+    assert!(
+        err.contains("ovh-okms://127.0.0.1") && err.contains("could not connect"),
+        "{err}"
+    );
+    assert!(!err.contains("pat-rootKeyTest"), "{err}");
+    assert!(!fresh.path().join("root.key").exists());
+
+    // Moving a running instance's key to it fails before anything changes.
+    let data = tempfile::tempdir().unwrap();
+    let key = keys.path().join("root.key");
+    write_new(&key, &AesGcmCipher::generate_key()).unwrap();
+    Server::start(config(data.path(), Some(&key)))
+        .await
+        .unwrap()
+        .shutdown();
+    let err = broker_server::rotate_root_key(
+        &config(data.path(), Some(&key)),
+        &NewRootKey::Kms(unreachable_kms(keys.path())),
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("could not connect"), "{err}");
+    Server::start(config(data.path(), Some(&key)))
+        .await
+        .unwrap()
+        .shutdown();
 }
 
 #[tokio::test]
