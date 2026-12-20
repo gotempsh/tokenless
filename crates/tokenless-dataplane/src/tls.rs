@@ -54,7 +54,8 @@ pub fn key_from_pem(context: &str, pem: &str) -> Result<PrivateKeyDer<'static>, 
 /// any process running as the proxy's user can add a root there (on macOS
 /// user trust settings need no admin; `SSL_CERT_FILE` and `SSL_CERT_DIR`
 /// need even less) and would then receive the credentials it injects.
-/// Control-plane and CLI clients, which inject nothing, trust it too.
+/// The control plane's and the CLI's own clients trust it too (see
+/// `broker_server::outbound_tls`).
 #[derive(Debug, Clone, Default)]
 pub struct UpstreamTrust {
     /// The Mozilla root set bundled in the binary (`webpki-roots`).

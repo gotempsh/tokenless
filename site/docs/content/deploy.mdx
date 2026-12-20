@@ -130,8 +130,15 @@ proxy's user could add a root there and receive the credentials the proxy
 injects. On macOS, user trust settings need no admin password, and
 `SSL_CERT_FILE` needs only an environment variable. That includes an agent
 on the same machine, which tokenless exists to keep from ever holding a
-key. Credential tests send the stored credential too, so they leave it out
-for the same reason. The other connections carry no stored credential.
+key. Credential tests send the same service credentials, so they leave it
+out for the same reason. Some of the other connections do carry secrets
+(the CLI's sign-in, the single sign-on client secret, a webhook's auth
+header), but a process that can add a root for the user they run as can
+already use those: the CLI's sign-in works for anything running as its
+user, and the server's user can read its database and root key. Without
+cosign, `tokenless update` checks downloads only against `SHA256SUMS`,
+which comes over the same connection; use `--require-signature` to insist
+on the signature check.
 
 ### Reaching a service behind a private CA
 

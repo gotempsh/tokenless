@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 tokenless contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! TLS for the HTTPS clients of the server and the CLI that send no
-//! stored credential: the CLI's sign-in and other management API calls,
-//! single sign-on, audit webhooks, OpenTelemetry export and update
+//! TLS for the HTTPS clients of the server and the CLI other than the
+//! proxy and credential tests: the CLI's sign-in and other management API
+//! calls, single sign-on, audit webhooks, OpenTelemetry export and update
 //! downloads.
 //!
 //! They trust the Mozilla roots bundled in the binary and the operating
@@ -13,12 +13,19 @@
 //! the store cannot be read in full, a warning is logged once and what
 //! could be read is used, with the bundled roots.
 //!
+//! Some of them carry secrets: the CLI's session or API key, the single
+//! sign-on client secret, a webhook's auth header. A process that can add
+//! a root to the trust store of the user they run as could intercept
+//! those, but such a process can already use them: the CLI's sign-in works
+//! for anything running as its user, and the server's user can read its
+//! database and root key.
+//!
 //! Deliberately not here:
 //! - the proxy's upstream TLS and credential tests ([`crate::probe`]).
-//!   Both send a credential, and decide whether the upstream is genuine
-//!   before they do, so they leave the OS store out: any process running as
-//!   the same user can add a root to it. The proxy trusts it only with
-//!   `node run --trust-os-roots`.
+//!   Both send the services' credentials, which an agent must never hold,
+//!   and decide whether the upstream is genuine before they do, so they
+//!   leave the OS store out: any process running as the same user can add
+//!   a root to it. The proxy trusts it only with `node run --trust-os-roots`.
 //! - the node API (mTLS, trusting only the node CA) and enrolment (only the
 //!   CA pinned by the join token).
 //!

@@ -276,8 +276,9 @@ impl Http {
         }
         // The OS trust store too, as for the CLI's other clients, so a
         // TLS-inspecting proxy the machine trusts works without
-        // --download-ca. What arrives is still checked against SHA256SUMS
-        // and, with cosign, that file's signature.
+        // --download-ca. SHA256SUMS comes over the same connection, so
+        // only cosign's signature check (--require-signature to insist on
+        // it) holds whatever TLS trusts.
         let trust = crate::outbound_tls::trust(&roots);
         let build = |redirect| {
             crate::outbound_tls::client_builder("download client", &trust)
