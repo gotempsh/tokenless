@@ -13,12 +13,16 @@
 //! the store cannot be read in full, a warning is logged once and what
 //! could be read is used, with the bundled roots.
 //!
-//! Some of them carry secrets: the CLI's session or API key, the single
-//! sign-on client secret, a webhook's auth header. A process that can add
-//! a root to the trust store of the user they run as could intercept
-//! those, but such a process can already use them: the CLI's sign-in works
-//! for anything running as its user, and the server's user can read its
-//! database and root key.
+//! That is a trade-off. These clients carry secrets: the CLI sends the
+//! person's password and authenticator codes (login and step-up), the
+//! session or API key, and the service credentials `service add` uploads;
+//! the server sends the single sign-on client secret and webhook auth
+//! headers. A process that can add a root for the user a client runs as,
+//! and can also get onto the network path to the other end, can read them.
+//! The clients ignore `HTTPS_PROXY` (except update downloads), so a root
+//! alone does not redirect them. The proxy is held to the stricter rule
+//! because it sends credentials on its own for every request an agent
+//! makes; these send one only when a person acts.
 //!
 //! Deliberately not here:
 //! - the proxy's upstream TLS and credential tests ([`crate::probe`]).
