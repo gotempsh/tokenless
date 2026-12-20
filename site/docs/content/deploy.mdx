@@ -237,6 +237,14 @@ tokenless admin rotate-root-key --root-key-file /etc/tokenless/root.key \
 It re-encrypts the instance key only, so it takes a moment however many
 secrets there are. Restart with the new file, then destroy the old one.
 
+Replacing the root key re-wraps the instance key; it doesn't replace it,
+or the data keys under it. So the old root key, with a copy of the
+database from before the change, still decrypts that copy, and through it
+the secrets in any later copy of the database too. Destroy the old key
+and every backup that holds it. If the old key may have leaked (a backup
+of a data directory that held its `root.key`, say), replacing it doesn't
+make the stored secrets safe again: rotate them at their services.
+
 ### Keep the root key in a KMS
 
 Instead of a file, the root key can be a key that never leaves a key
@@ -245,12 +253,13 @@ once, when it starts, and keeps it in memory from then on. Secrets, data
 keys and requests through the proxy never go to the KMS. Supported:
 **OVHcloud KMS** (OKMS).
 
-What it adds over a key file:
+What it adds over a key file, for copies made while the KMS holds the
+key:
 
 - A copy of the disk, a backup or the data directory decrypts nothing
-  without the KMS key, even if a `root.key` once sat next to the data.
-- Disabling or deleting the key in the KMS cuts off every copy at once,
-  including copies you don't know about.
+  without the KMS key.
+- Disabling or deleting the key in the KMS cuts off every such copy at
+  once, including copies you don't know about.
 - The KMS records every use of the key, in a log the server's host can't
   edit.
 
@@ -284,7 +293,14 @@ tokenless admin rotate-root-key --root-key-file /etc/tokenless/root.key \
 
 It checks that the KMS key can decrypt what it encrypted before it writes
 anything, so a credential allowed only to encrypt changes nothing. Then
-restart with `--root-key-kms` and destroy the old key file. `--out` moves
+restart with `--root-key-kms` and destroy the old key file.
+
+Moving the key doesn't reach copies made before the move: like replacing
+a key file (above), it re-wraps the instance key without replacing it. The
+old key file still opens a backup from before the move without the KMS,
+and through it the secrets in later copies, even once the KMS key is
+disabled. Destroy the old key file and the backups that hold it, and if
+it may have leaked, rotate the stored secrets at their services. `--out` moves
 the key back to a file the same way, and `--to-kms` moves it between two
 KMS keys reachable with the same credential.
 

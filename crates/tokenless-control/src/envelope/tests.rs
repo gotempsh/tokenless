@@ -356,3 +356,55 @@ fn a_truncated_external_instance_key_is_reported() {
     }
     assert!(wrapped_by(&[0x7f, 1, 2]).is_err());
 }
+
+/// Moving the root key re-wraps the instance key and keeps it, and the
+/// data keys under it. The docs promise only what follows from that: the
+/// old root key, with a copy of the database from before the move, still
+/// opens the secrets of any later copy. Should rotation ever replace the
+/// instance key, this test and the docs change together.
+#[tokio::test]
+async fn the_old_root_key_and_an_old_copy_still_open_later_secrets() {
+    let store = store();
+    let old_root = AesGcmCipher::generate_key();
+    Envelope::open(&old_root, store.clone()).await.unwrap();
+    // A backup taken before the move: the wrapped instance key.
+    let old_instance_row = store.get_key_material(INSTANCE_KEY).await.unwrap().unwrap();
+
+    let kms = FakeKms::new("fake://kms/one");
+    Envelope::rotate(
+        store.as_ref(),
+        &RootKey::Local(old_root.clone()),
+        &external(&kms),
+    )
+    .await
+    .unwrap();
+    let vault = VaultId::new();
+    let added_later = Envelope::open_with(&external(&kms), store.clone())
+        .await
+        .unwrap()
+        .encrypt(KeyScope::Vault(vault), b"added after the move", b"")
+        .await
+        .unwrap();
+
+    // The old backup's instance key row, with a later copy's data key row,
+    // opens under the old root key; the KMS is never asked.
+    let copy = self::store();
+    copy.put_key_material_if_absent(INSTANCE_KEY, old_instance_row)
+        .await
+        .unwrap();
+    let name = data_key_name(KeyScope::Vault(vault));
+    let data_key_row = store.get_key_material(&name).await.unwrap().unwrap();
+    copy.put_key_material_if_absent(&name, data_key_row)
+        .await
+        .unwrap();
+    let decrypts = kms.decrypts.load(std::sync::atomic::Ordering::Relaxed);
+    let opened = Envelope::open(&old_root, copy).await.unwrap();
+    assert_eq!(
+        opened.decrypt(&added_later, b"").await.unwrap().as_slice(),
+        b"added after the move"
+    );
+    assert_eq!(
+        kms.decrypts.load(std::sync::atomic::Ordering::Relaxed),
+        decrypts
+    );
+}

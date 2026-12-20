@@ -6,11 +6,14 @@
 //! The server asks the KMS to unwrap the instance key once, when it opens
 //! the database, and keeps the instance key in memory from then on: data
 //! keys and secrets never go to the KMS, and the proxy's request path never
-//! waits on it. What this protects is a copy of the data: without the KMS
-//! key, a copied disk, backup or data directory decrypts nothing, and
-//! disabling the key in the KMS cuts off every copy at once. It does not
-//! protect a running server from someone who can act as its OS user: they
-//! hold the same KMS credential the server does.
+//! waits on it. What this protects is a copy of the data made while the KMS
+//! holds the key: without the KMS key such a copy decrypts nothing, and
+//! disabling the key in the KMS cuts off every such copy at once. Moving an
+//! existing server's key here re-wraps the instance key without replacing
+//! it, so the old root key still opens copies from before the move, and
+//! through them the secrets of later copies. It does not protect a running
+//! server from someone who can act as its OS user: they hold the same KMS
+//! credential the server does.
 
 mod ovh;
 

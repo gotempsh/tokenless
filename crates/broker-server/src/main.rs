@@ -1877,7 +1877,11 @@ async fn admin(command: AdminCommand) -> Result<(), CliError> {
             }
             eprintln!();
             eprintln!("  Restart the server with: tokenless serve {restart} ...");
-            eprintln!("  The old key no longer opens this data: destroy it and its copies.");
+            eprintln!("  Only the instance key was re-wrapped: the old key still opens copies of the data");
+            eprintln!(
+                "  made before now, and through them the secrets added later. Destroy it and every"
+            );
+            eprintln!("  backup that holds it; if it may have leaked, rotate the stored secrets.");
             eprintln!();
             Ok(())
         }

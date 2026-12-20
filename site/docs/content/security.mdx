@@ -51,9 +51,11 @@ This page is the summary an operator needs.
   any secret store. A copy of the database alone exposes nothing, provided
   the root key is kept outside it
   ([Deploy → The root key](./deploy.mdx#the-root-key)). Keeping the root
-  key in a KMS protects copies and backups, and lets you cut them all off
-  by disabling the key; it doesn't protect a running server from someone
-  who can act as its OS user, who holds the server's KMS credential too.
+  key in a KMS protects copies and backups made while it holds the key, and
+  lets you cut those off by disabling the key. It doesn't reach copies made
+  before the key moved there, which the old key still opens, nor a running
+  server from someone who can act as its OS user, who holds the server's
+  KMS credential too.
 - **What a service does with a request it accepts.** A rule that allows
   `DELETE` lets an agent delete. Use read-only access and narrow paths
   where you can.
