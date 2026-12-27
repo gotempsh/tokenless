@@ -40,6 +40,7 @@ opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 percent-encoding = "2"
 rand.workspace = true
+ring.workspace = true
 rpassword.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
@@ -61,7 +62,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-keyutils = { version = "0.2", features = ["std"] }
@@ -78,7 +79,6 @@ prost.workspace = true
 tokenless-auth = { workspace = true, features = ["test-signing"] }
 tokenless-conformance.workspace = true
 rcgen.workspace = true
-ring.workspace = true
 totp-rs.workspace = true
 
 [lints]

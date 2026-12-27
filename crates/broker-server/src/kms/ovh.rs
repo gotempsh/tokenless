@@ -9,66 +9,38 @@
 //! with a bearer token (a personal access token or a service account's
 //! access token) or an access certificate (mutual TLS).
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::json;
 use tokenless_control::envelope::ExternalKey;
 use tokenless_control::ControlError;
-use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::KmsAuth;
+use super::http::{answered, Explained, KmsHttp, Refused};
+use super::{decode_answer, json_body, parse_answer, KmsAuth};
 use crate::ServerError;
 
-pub(crate) const SCHEME: &str = "ovh-okms://";
-const TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Tries per operation: a failed connection, a timeout, 429 and 5xx are
-/// retried; anything else is final.
-const ATTEMPTS: u32 = 3;
-const FIRST_BACKOFF: Duration = Duration::from_millis(250);
+pub(super) const SCHEME: &str = "ovh-okms://";
+pub(super) const FORM: &str = "ovh-okms://<region host>/<okms id>/<key id>";
 
 /// One service key in an OVHcloud KMS.
-pub(crate) struct OvhKey {
-    http: reqwest::Client,
+pub(super) struct OvhKey {
+    http: KmsHttp,
     /// `<origin>/api/<okms id>/v1/servicekey/<key id>`.
     key_url: String,
-    reference: String,
     bearer: Option<Zeroizing<String>>,
-    backoff: Duration,
-}
-
-impl std::fmt::Debug for OvhKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OvhKey")
-            .field("reference", &self.reference)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Serialize)]
-struct EncryptRequest<'a> {
-    plaintext: &'a str,
-    context: &'a str,
 }
 
 #[derive(Deserialize)]
-struct EncryptResponse {
+struct Encrypted {
     ciphertext: String,
 }
 
-#[derive(Serialize)]
-struct DecryptRequest<'a> {
-    ciphertext: &'a str,
-    context: &'a str,
-}
-
 #[derive(Deserialize)]
-struct DecryptResponse {
+struct Decrypted {
     plaintext: String,
 }
 
@@ -80,23 +52,36 @@ struct ErrorResponse {
     request_id: Option<String>,
 }
 
-fn invalid_uri(uri: &str, reason: &str) -> ServerError {
-    ServerError::Config {
-        reason: format!(
-            "--root-key-kms {uri}: {reason}; expected {SCHEME}<region host>/<okms id>/<key id>, as in {SCHEME}eu-west-rbx.okms.ovh.net/<okms id>/<key id>"
+fn explain(operation: &str, refused: &Refused<'_>) -> Explained {
+    let error: ErrorResponse = serde_json::from_str(refused.body).unwrap_or_default();
+    let hint = match refused.status.as_u16() {
+        401 | 403 => Some(format!(
+            "Check the credential, and that its IAM policy allows okms:apikms:serviceKey/{operation} on this key"
+        )),
+        404 => Some("Check the KMS ID, the key ID and the region host".into()),
+        _ => None,
+    };
+    Explained {
+        message: answered(
+            "the KMS",
+            refused.status,
+            error.errors.map(|m| m.join("; ")).as_deref(),
+            &[
+                ("error id", error.error_id.as_deref()),
+                ("request id", error.request_id.as_deref()),
+            ],
+            hint.as_deref(),
         ),
+        transient: false,
     }
 }
 
 impl OvhKey {
-    /// From `ovh-okms://<region host>/<okms id>/<key id>`, always over HTTPS.
-    pub(crate) fn from_uri(uri: &str, auth: KmsAuth) -> Result<Self, ServerError> {
-        let rest = uri
-            .strip_prefix(SCHEME)
-            .ok_or_else(|| invalid_uri(uri, "not an OVHcloud KMS key"))?;
-        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    /// From what follows the scheme, always over HTTPS.
+    pub fn from_uri(rest: &str, auth: KmsAuth) -> Result<Self, String> {
+        let parts: Vec<&str> = rest.split('/').collect();
         let [host, okms, key] = parts.as_slice() else {
-            return Err(invalid_uri(uri, "it needs a host, a KMS ID and a key ID"));
+            return Err("it needs a host, a KMS ID and a key ID".into());
         };
         let host = host.to_ascii_lowercase();
         let host_ok = !host.is_empty()
@@ -104,169 +89,74 @@ impl OvhKey {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':');
         if !host_ok {
-            return Err(invalid_uri(uri, &format!("'{host}' is not a host name")));
+            return Err(format!("'{host}' is not a host name"));
         }
-        let okms = Uuid::parse_str(okms)
-            .map_err(|_| invalid_uri(uri, &format!("the KMS ID '{okms}' is not a UUID")))?;
-        let key = Uuid::parse_str(key)
-            .map_err(|_| invalid_uri(uri, &format!("the key ID '{key}' is not a UUID")))?;
+        let okms =
+            Uuid::parse_str(okms).map_err(|_| format!("the KMS ID '{okms}' is not a UUID"))?;
+        let key = Uuid::parse_str(key).map_err(|_| format!("the key ID '{key}' is not a UUID"))?;
         let reference = format!("{SCHEME}{host}/{okms}/{key}");
-        Self::new(&format!("https://{host}"), okms, key, reference, auth, true)
+        Self::new(&format!("https://{host}"), okms, key, &reference, auth)
+            .map_err(|e| e.to_string())
     }
 
     fn new(
         origin: &str,
         okms: Uuid,
         key: Uuid,
-        reference: String,
+        reference: &str,
         auth: KmsAuth,
-        https_only: bool,
     ) -> Result<Self, ServerError> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(https_only)
-            .user_agent(concat!("tokenless/", env!("CARGO_PKG_VERSION")));
-        let bearer = match auth {
-            KmsAuth::Bearer(token) => Some(token),
-            KmsAuth::Certificate(identity) => {
-                builder = builder.identity(identity);
-                None
-            }
+        let (bearer, identity) = match auth {
+            KmsAuth::Bearer(token) => (Some(token), None),
+            KmsAuth::Certificate(identity) => (None, Some(identity)),
         };
-        let http = builder.build().map_err(|e| ServerError::Config {
-            reason: format!(
-                "--root-key-kms {reference}: building the HTTP client failed: {}",
-                e.without_url()
-            ),
-        })?;
         Ok(Self {
-            http,
+            http: KmsHttp::new("ovh", reference, origin, identity)?,
             key_url: format!("{origin}/api/{okms}/v1/servicekey/{key}"),
-            reference,
             bearer,
-            backoff: FIRST_BACKOFF,
         })
     }
 
-    fn failed(&self, operation: &str, reason: impl std::fmt::Display) -> ControlError {
-        ControlError::crypto(
-            &format!("kms.ovh.{operation}"),
-            format!("{} {operation}: {reason}", self.reference),
-        )
-    }
-
-    /// Posts `body` to `<key>/<operation>` and returns the answer's body,
-    /// retrying what may pass on a second try.
     async fn call(
         &self,
         operation: &str,
-        body: &Zeroizing<Vec<u8>>,
+        body: serde_json::Value,
     ) -> Result<Zeroizing<Vec<u8>>, ControlError> {
-        let url = format!("{}/{operation}", self.key_url);
-        let mut wait = self.backoff;
-        for attempt in 1..=ATTEMPTS {
-            let mut request = self
-                .http
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::ACCEPT, "application/json")
-                // reqwest keeps its own copy, which is not zeroized.
-                .body(body.to_vec());
-            if let Some(token) = &self.bearer {
-                request = request.bearer_auth(token.as_str());
-            }
-            let last = attempt == ATTEMPTS;
-            let retry = match request.send().await {
-                Ok(response) if response.status().is_success() => {
-                    let bytes = response.bytes().await.map_err(|e| {
-                        self.failed(operation, crate::webhook_transport::describe(e, TIMEOUT))
-                    })?;
-                    return Ok(Zeroizing::new(bytes.to_vec()));
+        let body = json_body(body);
+        self.http
+            .send(operation, explain, |client| {
+                let request = client
+                    .post(format!("{}/{operation}", self.key_url))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .body(body.to_vec());
+                match &self.bearer {
+                    Some(token) => request.bearer_auth(token.as_str()),
+                    None => request,
                 }
-                Ok(response) => {
-                    let status = response.status();
-                    let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || (status.is_server_error()
-                            && status != reqwest::StatusCode::NOT_IMPLEMENTED);
-                    if !transient || last {
-                        let text = response.text().await.unwrap_or_default();
-                        return Err(self.failed(operation, answered(operation, status, &text)));
-                    }
-                    format!("answered {status}")
-                }
-                Err(e) => {
-                    let transient = e.is_connect() || e.is_timeout();
-                    let reason = crate::webhook_transport::describe(e, TIMEOUT);
-                    if !transient || last {
-                        return Err(self.failed(operation, reason));
-                    }
-                    reason
-                }
-            };
-            warn!(
-                kms = %self.reference,
-                operation,
-                attempt,
-                reason = %retry,
-                "the KMS did not answer; retrying"
-            );
-            tokio::time::sleep(wait).await;
-            wait *= 4;
-        }
-        Err(self.failed(operation, "no attempt was made"))
+            })
+            .await
     }
-}
-
-/// Explains a refusal from the KMS, with the IDs its support asks for.
-fn answered(operation: &str, status: reqwest::StatusCode, body: &str) -> String {
-    let error: ErrorResponse = serde_json::from_str(body).unwrap_or_default();
-    let mut out = format!("the KMS answered {status}");
-    if let Some(messages) = error.errors.filter(|m| !m.is_empty()) {
-        out.push_str(": ");
-        out.push_str(&messages.join("; "));
-    }
-    let ids: Vec<String> = [
-        error.error_id.map(|id| format!("error id {id}")),
-        error.request_id.map(|id| format!("request id {id}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !ids.is_empty() {
-        out.push_str(&format!(" ({})", ids.join(", ")));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        out.push_str(&format!(
-            ". Check the credential, and that its IAM policy allows okms:apikms:serviceKey/{operation} on this key"
-        ));
-    } else if status == reqwest::StatusCode::NOT_FOUND {
-        out.push_str(". Check the KMS ID, the key ID and the region host");
-    }
-    out
 }
 
 #[async_trait]
 impl ExternalKey for OvhKey {
     fn reference(&self) -> &str {
-        &self.reference
+        self.http.reference()
     }
 
     async fn encrypt(&self, plaintext: &[u8], context: &str) -> Result<Vec<u8>, ControlError> {
-        let encoded = Zeroizing::new(STANDARD.encode(plaintext));
-        let body = Zeroizing::new(
-            serde_json::to_vec(&EncryptRequest {
-                plaintext: &encoded,
-                context,
-            })
-            .map_err(|e| self.failed("encrypt", e))?,
-        );
-        let answer = self.call("encrypt", &body).await?;
-        let parsed: EncryptResponse = serde_json::from_slice(&answer)
-            .map_err(|e| self.failed("encrypt", format!("unexpected answer: {e}")))?;
+        let answer = self
+            .call(
+                "encrypt",
+                json!({ "plaintext": STANDARD.encode(plaintext), "context": context }),
+            )
+            .await?;
+        let parsed: Encrypted = parse_answer(&self.http, "encrypt", &answer)?;
         if parsed.ciphertext.is_empty() {
-            return Err(self.failed("encrypt", "the KMS returned an empty ciphertext"));
+            return Err(self
+                .http
+                .failed("encrypt", "the KMS returned an empty ciphertext"));
         }
         Ok(parsed.ciphertext.into_bytes())
     }
@@ -276,23 +166,23 @@ impl ExternalKey for OvhKey {
         ciphertext: &[u8],
         context: &str,
     ) -> Result<Zeroizing<Vec<u8>>, ControlError> {
-        let ciphertext = std::str::from_utf8(ciphertext)
-            .map_err(|_| self.failed("decrypt", "the stored ciphertext is not a JWE string"))?;
-        let body = Zeroizing::new(
-            serde_json::to_vec(&DecryptRequest {
-                ciphertext,
-                context,
-            })
-            .map_err(|e| self.failed("decrypt", e))?,
-        );
-        let answer = self.call("decrypt", &body).await?;
-        let parsed: DecryptResponse = serde_json::from_slice(&answer)
-            .map_err(|e| self.failed("decrypt", format!("unexpected answer: {e}")))?;
-        let encoded = Zeroizing::new(parsed.plaintext);
-        STANDARD
-            .decode(encoded.as_bytes())
-            .map(Zeroizing::new)
-            .map_err(|e| self.failed("decrypt", format!("the plaintext is not base64: {e}")))
+        let ciphertext = std::str::from_utf8(ciphertext).map_err(|_| {
+            self.http
+                .failed("decrypt", "the stored ciphertext is not a JWE string")
+        })?;
+        let answer = self
+            .call(
+                "decrypt",
+                json!({ "ciphertext": ciphertext, "context": context }),
+            )
+            .await?;
+        let parsed: Decrypted = parse_answer(&self.http, "decrypt", &answer)?;
+        decode_answer(
+            &self.http,
+            "decrypt",
+            &STANDARD,
+            &Zeroizing::new(parsed.plaintext),
+        )
     }
 }
 
@@ -388,17 +278,14 @@ mod tests {
     }
 
     fn key(origin: &str) -> OvhKey {
-        let mut key = OvhKey::new(
+        OvhKey::new(
             origin,
             Uuid::parse_str(OKMS).unwrap(),
             Uuid::parse_str(KEY).unwrap(),
-            format!("{SCHEME}kms.test/{OKMS}/{KEY}"),
+            &format!("{SCHEME}kms.test/{OKMS}/{KEY}"),
             KmsAuth::Bearer(Zeroizing::new("pat-secret".into())),
-            false,
         )
-        .unwrap();
-        key.backoff = Duration::from_millis(1);
-        key
+        .unwrap()
     }
 
     #[tokio::test]
@@ -496,16 +383,38 @@ mod tests {
         assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
     }
 
+    /// Answers that stop halfway are tried again, and the third is whole.
+    #[tokio::test]
+    async fn an_answer_cut_short_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let body = r#"{"ciphertext":"jwe"}"#;
+            for sent in [&body[..5], &body[..5], body] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let _ = conn.read(&mut [0u8; 4096]).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                conn.write_all(sent.as_bytes()).await.unwrap();
+            }
+        });
+        let ct = key(&origin).encrypt(b"k", "ctx").await.unwrap();
+        assert_eq!(ct, b"jwe");
+        server.await.unwrap();
+    }
+
     #[test]
     fn the_uri_names_a_host_a_kms_and_a_key() {
-        let auth = || KmsAuth::Bearer(Zeroizing::new("t".into()));
-        let key = OvhKey::from_uri(
-            &format!(
-                "{SCHEME}EU-WEST-RBX.okms.ovh.net/{}/{KEY}/",
-                OKMS.to_uppercase()
-            ),
-            auth(),
-        )
+        let parse =
+            |rest: &str| OvhKey::from_uri(rest, KmsAuth::Bearer(Zeroizing::new("t".into())));
+        let key = parse(&format!(
+            "EU-WEST-RBX.okms.ovh.net/{}/{KEY}",
+            OKMS.to_uppercase()
+        ))
         .unwrap();
         assert_eq!(
             key.reference(),
@@ -515,32 +424,18 @@ mod tests {
             key.key_url,
             format!("https://eu-west-rbx.okms.ovh.net/api/{OKMS}/v1/servicekey/{KEY}")
         );
-        assert_eq!(
-            format!("{key:?}"),
-            format!("OvhKey {{ reference: \"{}\", .. }}", key.reference())
-        );
-
-        for (uri, says) in [
+        for (rest, says) in [
             (
-                format!("{SCHEME}host/{OKMS}"),
+                format!("host/{OKMS}"),
                 "needs a host, a KMS ID and a key ID",
             ),
-            (
-                format!("{SCHEME}host/nope/{KEY}"),
-                "KMS ID 'nope' is not a UUID",
-            ),
-            (
-                format!("{SCHEME}host/{OKMS}/nope"),
-                "key ID 'nope' is not a UUID",
-            ),
-            (format!("{SCHEME}user@host/{OKMS}/{KEY}"), "not a host name"),
-            (format!("{SCHEME}/{OKMS}/{KEY}"), "not a host name"),
+            (format!("host/nope/{KEY}"), "KMS ID 'nope' is not a UUID"),
+            (format!("host/{OKMS}/nope"), "key ID 'nope' is not a UUID"),
+            (format!("user@host/{OKMS}/{KEY}"), "not a host name"),
+            (format!("/{OKMS}/{KEY}"), "not a host name"),
         ] {
-            let err = OvhKey::from_uri(&uri, auth()).err().unwrap().to_string();
-            assert!(
-                err.contains(says) && err.contains("eu-west-rbx"),
-                "{uri}: {err}"
-            );
+            let err = parse(&rest).err().unwrap();
+            assert!(err.contains(says), "{rest}: {err}");
         }
     }
 }

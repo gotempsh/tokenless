@@ -54,8 +54,8 @@ This page is the summary an operator needs.
   key in a KMS protects copies and backups made while it holds the key, and
   lets you cut those off by disabling the key. It doesn't reach copies made
   before the key moved there, which the old key still opens, nor a running
-  server from someone who can act as its OS user, who holds the server's
-  KMS credential too.
+  server from someone who can act as its OS user, who can use the
+  KMS as the server does.
 - **What a service does with a request it accepts.** A rule that allows
   `DELETE` lets an agent delete. Use read-only access and narrow paths
   where you can.

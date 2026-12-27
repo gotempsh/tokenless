@@ -1057,14 +1057,24 @@ struct RootKeyArgs {
     #[arg(long, env = "TOKENLESS_ROOT_KEY_FILE", value_name = "PATH")]
     root_key_file: Option<PathBuf>,
     /// Keep the root key in a KMS instead, which unwraps the instance key
-    /// once at start: ovh-okms://<region host>/<okms id>/<key id> for
-    /// OVHcloud KMS. Needs --kms-token-file, or --kms-client-cert and
-    /// --kms-client-key.
+    /// once at start.
+    ///
+    /// The key is one of:
+    ///   aws-kms://arn:aws:kms:<region>:<account>:key/<key id>
+    ///   gcp-kms://projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>
+    ///   azure-kv://<vault>.vault.azure.net/<key name>
+    ///   ovh-okms://<region host>/<okms id>/<key id>
+    ///   scw-kms://<region>/<key id>
+    ///
+    /// AWS, Google Cloud and Azure take --kms-credentials-file, or use the
+    /// identity of the machine the server runs on. OVHcloud and Scaleway
+    /// take --kms-token-file.
     #[arg(
         long,
         env = "TOKENLESS_ROOT_KEY_KMS",
         value_name = "URI",
-        conflicts_with = "root_key_file"
+        conflicts_with = "root_key_file",
+        verbatim_doc_comment
     )]
     root_key_kms: Option<String>,
     #[command(flatten)]
@@ -1074,11 +1084,18 @@ struct RootKeyArgs {
 /// The credential for a KMS key, given by --root-key-kms or --to-kms.
 #[derive(clap::Args, Clone)]
 struct KmsAuthArgs {
-    /// File holding a bearer token for the KMS: an OVHcloud personal
-    /// access token, or a service account's access token.
+    /// File holding a token for the KMS. OVHcloud: a personal access
+    /// token, or a service account's access token. Scaleway: an API key's
+    /// secret.
     #[arg(long, env = "TOKENLESS_KMS_TOKEN_FILE", value_name = "PATH")]
     kms_token_file: Option<PathBuf>,
-    /// Access certificate (PEM) for the KMS, with --kms-client-key.
+    /// The provider's credentials file. AWS: a shared credentials file.
+    /// Google Cloud: a service account key (JSON). Azure: a service
+    /// principal (JSON), as `az ad sp create-for-rbac` prints it.
+    #[arg(long, env = "TOKENLESS_KMS_CREDENTIALS_FILE", value_name = "PATH")]
+    kms_credentials_file: Option<PathBuf>,
+    /// OVHcloud: access certificate (PEM), with --kms-client-key, instead
+    /// of a token.
     #[arg(
         long,
         env = "TOKENLESS_KMS_CLIENT_CERT",
@@ -1101,6 +1118,7 @@ impl KmsAuthArgs {
         KmsConfig {
             uri: uri.to_string(),
             token_file: self.kms_token_file.clone(),
+            credentials_file: self.kms_credentials_file.clone(),
             client_cert: self.kms_client_cert.clone(),
             client_key: self.kms_client_key.clone(),
         }
@@ -1149,18 +1167,16 @@ enum AdminCommand {
     /// Replace the root key. Writes a new key to --out, or uses a KMS key
     /// with --to-kms, and re-wraps the instance key under it; no secret is
     /// re-encrypted. Restart `serve` with the new key afterwards and
-    /// destroy the old one. The KMS credential flags (--kms-token-file,
-    /// --kms-client-cert, --kms-client-key) serve both the current key and
-    /// --to-kms.
+    /// destroy the old one. The --kms-* credential flags serve both the
+    /// current key and --to-kms.
     #[command(group(clap::ArgGroup::new("new_key").required(true).args(["out", "to_kms"])))]
     RotateRootKey {
         /// Where to write a new local root key; must not exist yet.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
-        /// Move the root key to this KMS key instead, such as
-        /// ovh-okms://<region host>/<okms id>/<key id>. The key must allow
-        /// both encrypt and decrypt; that is checked before anything is
-        /// written.
+        /// Move the root key to this KMS key instead, written as for
+        /// --root-key-kms. The key must allow both encrypt and decrypt;
+        /// that is checked before anything is written.
         #[arg(long, value_name = "URI")]
         to_kms: Option<String>,
         /// The server's data directory (the one `serve` uses).
@@ -1367,8 +1383,10 @@ async fn serve(args: ServeArgs) -> Result<(), CliError> {
             match &key_hint {
                 Some(RootKeyInput::File(path)) => format!(" --root-key-file {}", path.display()),
                 Some(RootKeyInput::Value(_)) => " (with TOKENLESS_ROOT_KEY set)".into(),
-                Some(RootKeyInput::Kms(kms)) =>
-                    format!(" --root-key-kms {} (with the same KMS credential)", kms.uri),
+                Some(RootKeyInput::Kms(kms)) => format!(
+                    " --root-key-kms {} (with the same KMS credential, if you gave one)",
+                    kms.uri
+                ),
                 None => String::new(),
             }
         );
@@ -1857,7 +1875,9 @@ async fn admin(command: AdminCommand) -> Result<(), CliError> {
                     (NewRootKey::File(path), restart)
                 }
                 (None, Some(uri)) => {
-                    let restart = format!("--root-key-kms {uri} (with the same KMS credential)");
+                    let restart = format!(
+                        "--root-key-kms {uri} (with the same KMS credential, if you gave one)"
+                    );
                     (NewRootKey::Kms(key.kms.config(&uri)), restart)
                 }
                 (None, None) => {
@@ -3174,7 +3194,33 @@ mod tests {
             "k"
         ])
         .is_ok());
-        // One root key, and one KMS credential.
+        // A move between clouds may need one credential for each.
+        let Ok(cli) = parse(&[
+            "admin",
+            "rotate-root-key",
+            "--root-key-kms",
+            kms,
+            "--kms-token-file",
+            "t",
+            "--to-kms",
+            "gcp-kms://projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            "--kms-credentials-file",
+            "sa.json",
+        ]) else {
+            panic!("a move from one KMS to another parses")
+        };
+        let super::Command::Admin {
+            command: super::AdminCommand::RotateRootKey { key, .. },
+        } = cli.command
+        else {
+            panic!("expected rotate-root-key")
+        };
+        let both = key.kms.config(kms);
+        assert_eq!(
+            (both.token_file, both.credentials_file),
+            (Some("t".into()), Some("sa.json".into()))
+        );
+        // One root key, and one credential for it.
         assert!(parse(&["serve", "--root-key-kms", kms, "--root-key-file", "f"]).is_err());
         assert!(parse(&[
             "serve",

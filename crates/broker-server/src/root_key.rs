@@ -271,8 +271,7 @@ mod tests {
         let input = RootKeyInput::Kms(KmsConfig {
             uri: "ovh-okms://eu-west-rbx.okms.ovh.net/0f6e3f86-1c3c-4a4e-9a51-2f4f0d8a0c11/5b0c1f4e-8d6a-4c55-b1a2-3c4d5e6f7a8b".into(),
             token_file: Some(token),
-            client_cert: None,
-            client_key: None,
+            ..KmsConfig::default()
         });
         let found = resolve(Some(&input), dir.path(), false).unwrap();
         assert!(found.in_data_dir.is_none());

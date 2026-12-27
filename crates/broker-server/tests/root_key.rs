@@ -187,8 +187,7 @@ fn unreachable_kms(dir: &Path) -> KmsConfig {
             "ovh-okms://127.0.0.1:{port}/0f6e3f86-1c3c-4a4e-9a51-2f4f0d8a0c11/5b0c1f4e-8d6a-4c55-b1a2-3c4d5e6f7a8b"
         ),
         token_file: Some(token),
-        client_cert: None,
-        client_key: None,
+        ..KmsConfig::default()
     }
 }
 
