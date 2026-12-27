@@ -316,20 +316,79 @@ async fn a_kms_key_that_cannot_decrypt_is_refused_before_anything_changes() {
     .unwrap()
     .to_string();
     assert!(
-        err.contains("could not unwrap it again, so nothing was changed")
+        err.contains("could not unwrap it again, so the stored root key was not changed")
             && err.contains("403 not allowed"),
         "{err}"
     );
     assert_eq!(store.get_key_material(INSTANCE_KEY).await.unwrap(), before);
     Envelope::open(&local, store.clone()).await.unwrap();
 
-    // A first start under it fails too, rather than leave a key it can't open.
-    let err = Envelope::open_with(&external(&encrypt_only), self::store())
+    // A first start under it fails too, and leaves nothing behind: the
+    // same data then starts under another key.
+    let fresh = self::store();
+    let err = Envelope::open_with(&external(&encrypt_only), fresh.clone())
         .await
         .err()
         .unwrap()
         .to_string();
     assert!(err.contains("403 not allowed"), "{err}");
+    assert!(fresh
+        .get_key_material(INSTANCE_KEY)
+        .await
+        .unwrap()
+        .is_none());
+    Envelope::open_with(&external(&FakeKms::new("fake://kms/other")), fresh)
+        .await
+        .unwrap();
+}
+
+/// A KMS that, while asked to wrap, lets another rotation finish first.
+struct Overtaken {
+    inner: Arc<FakeKms>,
+    store: Arc<MemoryStore>,
+    old: RootKey,
+    winner: RootKey,
+}
+
+#[async_trait]
+impl ExternalKey for Overtaken {
+    fn reference(&self) -> &str {
+        self.inner.reference()
+    }
+
+    async fn encrypt(&self, plaintext: &[u8], context: &str) -> Result<Vec<u8>, ControlError> {
+        Envelope::rotate(self.store.as_ref(), &self.old, &self.winner).await?;
+        self.inner.encrypt(plaintext, context).await
+    }
+
+    async fn decrypt(
+        &self,
+        ciphertext: &[u8],
+        context: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, ControlError> {
+        self.inner.decrypt(ciphertext, context).await
+    }
+}
+
+#[tokio::test]
+async fn of_two_overlapping_rotations_one_wins_and_the_other_says_so() {
+    let store = store();
+    let old = AesGcmCipher::generate_key();
+    Envelope::open(&old, store.clone()).await.unwrap();
+    let winner = RootKey::Local(AesGcmCipher::generate_key());
+    let loser = RootKey::External(Arc::new(Overtaken {
+        inner: FakeKms::new("fake://kms/late"),
+        store: store.clone(),
+        old: RootKey::Local(old.clone()),
+        winner: winner.clone(),
+    }));
+    let err = Envelope::rotate(store.as_ref(), &RootKey::Local(old), &loser)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("replaced by someone else"), "{err}");
+    Envelope::open_with(&winner, store).await.unwrap();
 }
 
 #[test]

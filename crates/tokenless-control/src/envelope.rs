@@ -167,6 +167,43 @@ fn wrapped_by(wrapped: &[u8]) -> Result<WrappedBy<'_>, ControlError> {
     }
 }
 
+/// [`wrap_instance`], then unwraps the result and compares: a KMS
+/// credential that may encrypt but not decrypt must not leave an instance
+/// key nobody can open. Nothing is stored here.
+async fn wrap_checked(
+    root: &RootKey,
+    instance: &[u8],
+    operation: &str,
+) -> Result<Vec<u8>, ControlError> {
+    let wrapped = wrap_instance(root, instance).await?;
+    let check = unwrap_instance(
+        root,
+        &wrapped,
+        operation,
+        "the new root key could not unwrap what it wrapped",
+    )
+    .await
+    .map_err(|e| {
+        ControlError::crypto(
+            operation,
+            format!(
+                "{} wrapped the instance key but could not unwrap it again, so the stored root key was not changed: {e}. A KMS credential needs permission to decrypt as well as encrypt",
+                root.describe()
+            ),
+        )
+    })?;
+    if check.as_slice() != instance {
+        return Err(ControlError::crypto(
+            operation,
+            format!(
+                "{} returned a different instance key than it was given, so the stored root key was not changed",
+                root.describe()
+            ),
+        ));
+    }
+    Ok(wrapped)
+}
+
 async fn wrap_instance(root: &RootKey, instance: &[u8]) -> Result<Vec<u8>, ControlError> {
     match root {
         RootKey::Local(key) => AesGcmCipher::new(key)?.seal(instance, INSTANCE_KEY.as_bytes()),
@@ -321,26 +358,24 @@ impl Envelope {
                 })?;
             }
         }
-        let wrapped = match store.get_key_material(INSTANCE_KEY).await? {
-            Some(wrapped) => wrapped,
+        const MISMATCH: &str = "the root key does not match the one this data is encrypted with; start with the original root key (--root-key-file or TOKENLESS_ROOT_KEY)";
+        let instance = match store.get_key_material(INSTANCE_KEY).await? {
+            Some(wrapped) => unwrap_instance(root, &wrapped, "envelope.open", MISMATCH).await?,
             None => {
                 let fresh = AesGcmCipher::generate_key();
-                let wrapped = wrap_instance(root, fresh.as_ref()).await?;
-                info!(root = %root.describe(), "created the instance key");
-                store
-                    .put_key_material_if_absent(INSTANCE_KEY, wrapped)
-                    .await?
+                let wrapped = wrap_checked(root, fresh.as_ref(), "envelope.open").await?;
+                let stored = store
+                    .put_key_material_if_absent(INSTANCE_KEY, wrapped.clone())
+                    .await?;
+                if stored == wrapped {
+                    info!(root = %root.describe(), "created the instance key");
+                    Zeroizing::new(fresh.to_vec())
+                } else {
+                    // Another server stored its instance key first.
+                    unwrap_instance(root, &stored, "envelope.open", MISMATCH).await?
+                }
             }
         };
-        // Unwrapping what was just stored also proves, on a first start,
-        // that an external key may decrypt as well as encrypt.
-        let instance = unwrap_instance(
-            root,
-            &wrapped,
-            "envelope.open",
-            "the root key does not match the one this data is encrypted with; start with the original root key (--root-key-file or TOKENLESS_ROOT_KEY)",
-        )
-        .await?;
         let envelope = Self {
             store,
             instance_key: AesGcmCipher::new(&*to_key(INSTANCE_KEY, &instance)?)?,
@@ -426,37 +461,12 @@ impl Envelope {
             "the current root key does not match the one this data is encrypted with",
         )
         .await?;
-        let rewrapped = wrap_instance(new_root, &instance).await?;
-        let check = unwrap_instance(
-            new_root,
-            &rewrapped,
-            "envelope.rotate",
-            "the new root key could not unwrap what it wrapped",
-        )
-        .await
-        .map_err(|e| {
-            ControlError::crypto(
-                "envelope.rotate",
-                format!(
-                    "{} wrapped the instance key but could not unwrap it again, so nothing was changed: {e}. A KMS credential needs permission to decrypt as well as encrypt",
-                    new_root.describe()
-                ),
-            )
-        })?;
-        if check.as_slice() != instance.as_slice() {
-            return Err(ControlError::crypto(
-                "envelope.rotate",
-                format!(
-                    "{} returned a different instance key than it was given, so nothing was changed",
-                    new_root.describe()
-                ),
-            ));
-        }
+        let rewrapped = wrap_checked(new_root, &instance, "envelope.rotate").await?;
         let event = AuditEvent::new("system", "keys.rotate_root", AuditOutcome::Success)
             .detail("from", old_root.describe())
             .detail("to", new_root.describe());
         store
-            .replace_key_material(INSTANCE_KEY, rewrapped, &[event])
+            .replace_key_material(INSTANCE_KEY, &wrapped, rewrapped, &[event])
             .await?;
         info!(from = %old_root.describe(), to = %new_root.describe(), "root key replaced");
         Ok(())

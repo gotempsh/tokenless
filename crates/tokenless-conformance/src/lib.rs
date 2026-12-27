@@ -3225,7 +3225,7 @@ pub async fn node_store_suite(store: &dyn NodeStore) -> Result<(), ConformanceFa
     );
 
     let missing = store
-        .replace_key_material("absent", b"x".to_vec(), &[])
+        .replace_key_material("absent", b"first", b"x".to_vec(), &[])
         .await;
     ensure!(
         S,
@@ -3233,8 +3233,17 @@ pub async fn node_store_suite(store: &dyn NodeStore) -> Result<(), ConformanceFa
         matches!(missing, Err(StoreError::NotFound { .. })),
         "replacing missing key material must be NotFound, got {missing:?}"
     );
+    let stale = store
+        .replace_key_material("k", b"second", b"x".to_vec(), &[])
+        .await;
+    ensure!(
+        S,
+        "key_replace_stale",
+        matches!(stale, Err(StoreError::Conflict { .. })),
+        "replacing key material that has changed must be Conflict, got {stale:?}"
+    );
     store
-        .replace_key_material("k", b"rewrapped".to_vec(), &[])
+        .replace_key_material("k", b"first", b"rewrapped".to_vec(), &[])
         .await
         .map_err(backend(S, "key_replace"))?;
     let listed = store

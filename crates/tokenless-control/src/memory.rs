@@ -1521,6 +1521,7 @@ impl NodeStore for MemoryStore {
     async fn replace_key_material(
         &self,
         name: &str,
+        expected: &[u8],
         value: Vec<u8>,
         audit: &[AuditEvent],
     ) -> Result<(), StoreError> {
@@ -1529,6 +1530,12 @@ impl NodeStore for MemoryStore {
             .key_material
             .get_mut(name)
             .ok_or_else(|| StoreError::not_found("key material", name))?;
+        if slot != expected {
+            return Err(StoreError::Conflict {
+                entity: "key material",
+                detail: format!("'{name}' was replaced by someone else in the meantime"),
+            });
+        }
         *slot = value;
         inner.audit.extend_from_slice(audit);
         Ok(())

@@ -2618,18 +2618,33 @@ impl NodeStore for SqliteStore {
     async fn replace_key_material(
         &self,
         name: &str,
+        expected: &[u8],
         value: Vec<u8>,
         audit: &[AuditEvent],
     ) -> Result<(), StoreError> {
         let mut tx = self.begin("replace_key_material").await?;
-        let result = sqlx::query("UPDATE key_material SET value = ? WHERE name = ?")
+        let result = sqlx::query("UPDATE key_material SET value = ? WHERE name = ? AND value = ?")
             .bind(value)
             .bind(name)
+            .bind(expected)
             .execute(&mut *tx)
             .await
             .map_err(db("replace key material", "key_material"))?;
         if result.rows_affected() == 0 {
-            return Err(StoreError::not_found("key material", name));
+            let exists = sqlx::query("SELECT 1 FROM key_material WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db("replace key material", "key_material"))?
+                .is_some();
+            return Err(if exists {
+                StoreError::Conflict {
+                    entity: "key material",
+                    detail: format!("'{name}' was replaced by someone else in the meantime"),
+                }
+            } else {
+                StoreError::not_found("key material", name)
+            });
         }
         finish(tx, audit, "replace_key_material").await
     }
