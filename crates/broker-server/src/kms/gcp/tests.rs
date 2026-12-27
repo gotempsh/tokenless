@@ -212,6 +212,27 @@ fn only_a_service_account_key_is_accepted() {
     assert!(GcpKey::from_uri(NAME, Some(&path)).is_ok());
 }
 
+/// A template or an environment variable often turns the key's line breaks
+/// into the two characters `\\n`, or into spaces.
+#[test]
+fn a_key_without_its_line_breaks_is_not_quoted() {
+    let mut file: Value = serde_json::from_str(&key_file("https://t")).unwrap();
+    let pem = text(&file["private_key"]);
+    let secret = format!("{:?}", &TEST_KEY.as_bytes()[..12]);
+    let secret = secret.trim_matches(['[', ']']);
+    for broken in [pem.replace('\n', "\\n"), pem.replace('\n', " ")] {
+        for end in ["", "\n"] {
+            file["private_key"] = format!("{broken}{end}").into();
+            let err = ServiceAccount::parse(&file.to_string()).err().unwrap();
+            assert!(err.contains("line breaks are intact"), "{err}");
+            assert!(
+                !err.contains(secret) && !err.contains(&TEST_KEY[..12]),
+                "{err}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_uri_is_a_key_name() {
     let key = GcpKey::from_uri(&NAME.replace("example", "example.com:p"), None).unwrap();

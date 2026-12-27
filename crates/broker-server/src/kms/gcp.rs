@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokenless_control::envelope::ExternalKey;
 use tokenless_control::ControlError;
+use tokenless_dataplane::tls::pem_problem;
 use zeroize::Zeroizing;
 
 use super::http::{answered, Explained, KmsHttp, Refused};
@@ -249,7 +250,7 @@ impl ServiceAccount {
             return Err("it lacks client_email, private_key_id or private_key".into());
         };
         let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
-            .map_err(|e| format!("its private key is not PKCS#8 PEM: {e}"))?;
+            .map_err(|e| format!("its private key is not PKCS#8 PEM: {}", pem_problem(&e)))?;
         let key = RsaKeyPair::from_pkcs8(der.secret_pkcs8_der())
             .map_err(|e| format!("its private key was rejected: {e}"))?;
         Ok(Self {

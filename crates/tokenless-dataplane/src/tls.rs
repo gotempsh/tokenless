@@ -11,7 +11,7 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::pem::{self, PemObject};
 use sha2::{Digest, Sha256};
 
 use crate::error::DataPlaneError;
@@ -24,13 +24,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Why PEM text could not be read, quoting none of it. The parser's own
+/// message holds the line it stopped at, and a key whose line breaks were
+/// lost is a single line.
+pub fn pem_problem(error: &pem::Error) -> &'static str {
+    match error {
+        pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
+            "a BEGIN or END line is broken or missing; check that the line breaks are intact"
+        }
+        pem::Error::Base64Decode(_) => "a block's contents are not valid base64",
+        pem::Error::NoItemsFound => "it holds no PEM block of the expected kind",
+        pem::Error::SectionTooLarge => "a block is too large",
+        _ => "it could not be read as PEM",
+    }
+}
+
 pub fn certs_from_pem(
     context: &str,
     pem: &str,
 ) -> Result<Vec<CertificateDer<'static>>, DataPlaneError> {
     let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| DataPlaneError::tls(context, e))?;
+        .map_err(|e| DataPlaneError::tls(context, pem_problem(&e)))?;
     if certs.is_empty() {
         return Err(DataPlaneError::tls(context, "no certificate found in PEM"));
     }
@@ -38,7 +53,8 @@ pub fn certs_from_pem(
 }
 
 pub fn key_from_pem(context: &str, pem: &str) -> Result<PrivateKeyDer<'static>, DataPlaneError> {
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| DataPlaneError::tls(context, e))
+    PrivateKeyDer::from_pem_slice(pem.as_bytes())
+        .map_err(|e| DataPlaneError::tls(context, pem_problem(&e)))
 }
 
 /// Client config for connecting to real upstreams.
@@ -190,4 +206,32 @@ pub fn leaf_server_config(
         .map_err(|e| DataPlaneError::tls(host, e))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Line breaks lost to escaping or a template leave the key on the line
+    /// the parser stops at.
+    #[test]
+    fn a_key_without_its_line_breaks_is_not_quoted() {
+        let body = "MIISECRET";
+        let bytes = format!("{:?}", body.as_bytes());
+        let bytes = bytes.trim_matches(['[', ']']);
+        for sep in ["\\n", " ", ""] {
+            for end in ["", "\n"] {
+                let pem = format!(
+                    "-----BEGIN PRIVATE KEY-----{sep}{body}{sep}-----END PRIVATE KEY-----{sep}{end}"
+                );
+                for err in [
+                    key_from_pem("key", &pem).unwrap_err().to_string(),
+                    certs_from_pem("cert", &pem).unwrap_err().to_string(),
+                ] {
+                    assert!(err.contains("line breaks are intact"), "{err}");
+                    assert!(!err.contains(body) && !err.contains(bytes), "{err}");
+                }
+            }
+        }
+    }
 }
