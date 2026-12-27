@@ -7,6 +7,7 @@
 pub mod api;
 pub mod api_tls;
 pub mod error;
+pub mod kms;
 pub mod launcher;
 pub mod local_proxy;
 pub mod node_api;
@@ -33,6 +34,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 pub use error::{ApiError, ServerError};
+pub use kms::KmsConfig;
 pub use root_key::RootKeyInput;
 use store::SqliteStore;
 
@@ -150,7 +152,7 @@ async fn open_control(config: &ServerConfig) -> Result<Opened, ServerError> {
     let store = open_store(config).await?;
     let empty = Envelope::is_empty(store.as_ref()).await?;
     let root = root_key::resolve(config.root_key.as_ref(), &config.data_dir, empty)?;
-    let cipher = Arc::new(Envelope::open(&root.key, store.clone()).await?);
+    let cipher = Arc::new(Envelope::open_with(&root.key, store.clone()).await?);
     let stores = Stores {
         credentials: store.clone(),
         policy: store.clone(),
@@ -206,27 +208,42 @@ pub async fn reset_password(
     Ok(opened.control.auth.reset_password(username).await?)
 }
 
-/// Replaces the root key: writes a new one to `new_key_file` (which must
-/// not exist) and re-wraps the instance key under it. No secret is
-/// re-encrypted. Run on the server's host with the current root key in
-/// `config`; restart the server with the new key afterwards.
-pub async fn rotate_root_key(
-    config: &ServerConfig,
-    new_key_file: &Path,
-) -> Result<(), ServerError> {
+/// Where `rotate_root_key` moves the root key.
+#[derive(Debug, Clone)]
+pub enum NewRootKey {
+    /// A new local key, written to this file, which must not exist.
+    File(PathBuf),
+    /// A key in an external KMS.
+    Kms(KmsConfig),
+}
+
+/// Replaces the root key and re-wraps the instance key under it. No
+/// secret is re-encrypted. Run on the server's host with the current root
+/// key in `config`; restart the server with the new key afterwards.
+pub async fn rotate_root_key(config: &ServerConfig, new: &NewRootKey) -> Result<(), ServerError> {
     let store = open_store(config).await?;
     let current = root_key::resolve(config.root_key.as_ref(), &config.data_dir, false)?;
     // Creates the hierarchy, or finishes moving secrets into it, under the
     // current key before it is replaced.
-    Envelope::open(&current.key, store.clone()).await?;
-    let new_key = tokenless_control::cipher::AesGcmCipher::generate_key();
-    root_key::write_new(new_key_file, &new_key)?;
-    if let Err(e) = Envelope::rotate_root(store.as_ref(), &current.key, &new_key).await {
-        // The new key was never used; don't leave a file that looks valid.
-        let _ = std::fs::remove_file(new_key_file);
-        return Err(e.into());
+    Envelope::open_with(&current.key, store.clone()).await?;
+    match new {
+        NewRootKey::File(path) => {
+            let new_key = tokenless_control::cipher::AesGcmCipher::generate_key();
+            root_key::write_new(path, &new_key)?;
+            let new_root = tokenless_control::envelope::RootKey::Local(new_key);
+            if let Err(e) = Envelope::rotate(store.as_ref(), &current.key, &new_root).await {
+                // The new key was never used; don't leave a file that looks valid.
+                let _ = std::fs::remove_file(path);
+                return Err(e.into());
+            }
+            info!(path = %path.display(), "root key replaced by a new key file");
+        }
+        NewRootKey::Kms(kms) => {
+            let new_root = tokenless_control::envelope::RootKey::External(kms::connect(kms)?);
+            Envelope::rotate(store.as_ref(), &current.key, &new_root).await?;
+            info!(kms = %new_root.describe(), "root key moved to the KMS");
+        }
     }
-    info!(path = %new_key_file.display(), "root key replaced");
     Ok(())
 }
 

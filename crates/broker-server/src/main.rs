@@ -28,7 +28,7 @@ use broker_server::launcher::{parse_duration_secs, parse_label, LauncherError};
 use broker_server::local_proxy::{self, LocalProxyConfig};
 use broker_server::telemetry::{self, Component, Settings as TelemetrySettings, Telemetry};
 use broker_server::update::{self, Outcome as UpdateOutcome, UpdateError};
-use broker_server::{RootKeyInput, Server, ServerConfig};
+use broker_server::{KmsConfig, NewRootKey, RootKeyInput, Server, ServerConfig};
 use clap::{Parser, Subcommand};
 use messages::{detail, say};
 use serde::Serialize;
@@ -1046,8 +1046,9 @@ enum ProxyCommand {
     },
 }
 
-/// Where the root key comes from. Without either, it is read from (or
-/// generated in) the data directory, and the server warns at every start.
+/// Where the root key comes from. Without any of these, it is read from
+/// (or generated in) the data directory, and the server warns at every
+/// start.
 #[derive(clap::Args, Clone)]
 struct RootKeyArgs {
     /// File holding the root key (32 bytes, or base64), kept outside the
@@ -1055,17 +1056,94 @@ struct RootKeyArgs {
     /// to the base64 key.
     #[arg(long, env = "TOKENLESS_ROOT_KEY_FILE", value_name = "PATH")]
     root_key_file: Option<PathBuf>,
+    /// Keep the root key in a KMS instead, which unwraps the instance key
+    /// once at start.
+    ///
+    /// The key is one of:
+    ///   aws-kms://arn:aws:kms:<region>:<account>:key/<key id>
+    ///   gcp-kms://projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>
+    ///   azure-kv://<vault>.vault.azure.net/<key name>
+    ///   ovh-okms://<region host>/<okms id>/<key id>
+    ///   scw-kms://<region>/<key id>
+    ///
+    /// AWS, Google Cloud and Azure take --kms-credentials-file, or use the
+    /// identity of the machine the server runs on. OVHcloud and Scaleway
+    /// take --kms-token-file.
+    #[arg(
+        long,
+        env = "TOKENLESS_ROOT_KEY_KMS",
+        value_name = "URI",
+        conflicts_with = "root_key_file",
+        verbatim_doc_comment
+    )]
+    root_key_kms: Option<String>,
+    #[command(flatten)]
+    kms: KmsAuthArgs,
+}
+
+/// The credential for a KMS key, given by --root-key-kms or --to-kms.
+#[derive(clap::Args, Clone)]
+struct KmsAuthArgs {
+    /// File holding a token for the KMS. OVHcloud: a personal access
+    /// token, or a service account's access token. Scaleway: an API key's
+    /// secret.
+    #[arg(long, env = "TOKENLESS_KMS_TOKEN_FILE", value_name = "PATH")]
+    kms_token_file: Option<PathBuf>,
+    /// The provider's credentials file. AWS: a shared credentials file.
+    /// Google Cloud: a service account key (JSON). Azure: a service
+    /// principal (JSON), as `az ad sp create-for-rbac` prints it.
+    #[arg(long, env = "TOKENLESS_KMS_CREDENTIALS_FILE", value_name = "PATH")]
+    kms_credentials_file: Option<PathBuf>,
+    /// OVHcloud: access certificate (PEM), with --kms-client-key, instead
+    /// of a token.
+    #[arg(
+        long,
+        env = "TOKENLESS_KMS_CLIENT_CERT",
+        value_name = "PATH",
+        conflicts_with = "kms_token_file"
+    )]
+    kms_client_cert: Option<PathBuf>,
+    /// The access certificate's private key (PEM).
+    #[arg(
+        long,
+        env = "TOKENLESS_KMS_CLIENT_KEY",
+        value_name = "PATH",
+        conflicts_with = "kms_token_file"
+    )]
+    kms_client_key: Option<PathBuf>,
+}
+
+impl KmsAuthArgs {
+    fn config(&self, uri: &str) -> KmsConfig {
+        KmsConfig {
+            uri: uri.to_string(),
+            token_file: self.kms_token_file.clone(),
+            credentials_file: self.kms_credentials_file.clone(),
+            client_cert: self.kms_client_cert.clone(),
+            client_key: self.kms_client_key.clone(),
+        }
+    }
 }
 
 impl RootKeyArgs {
-    fn input(&self) -> Option<RootKeyInput> {
-        match &self.root_key_file {
-            Some(path) => Some(RootKeyInput::File(path.clone())),
-            None => std::env::var("TOKENLESS_ROOT_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| RootKeyInput::Value(Zeroizing::new(v))),
+    fn input(&self) -> Result<Option<RootKeyInput>, CliError> {
+        let env_key = std::env::var("TOKENLESS_ROOT_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(Zeroizing::new);
+        if let Some(uri) = &self.root_key_kms {
+            if env_key.is_some() {
+                return Err(broker_server::ServerError::Config {
+                    reason: "TOKENLESS_ROOT_KEY is set as well as --root-key-kms; unset one, so it is clear which key opens the data".into(),
+                }
+                .into());
+            }
+            return Ok(Some(RootKeyInput::Kms(self.kms.config(uri))));
         }
+        Ok(match &self.root_key_file {
+            Some(path) => Some(RootKeyInput::File(path.clone())),
+            None => env_key.map(RootKeyInput::Value),
+        })
     }
 }
 
@@ -1086,13 +1164,21 @@ enum AdminCommand {
         #[command(flatten)]
         key: RootKeyArgs,
     },
-    /// Replace the root key. Writes a new key to --out and re-wraps the
-    /// instance key under it; no secret is re-encrypted. Restart `serve`
-    /// with the new key afterwards and destroy the old one.
+    /// Replace the root key. Writes a new key to --out, or uses a KMS key
+    /// with --to-kms, and re-wraps the instance key under it; no secret is
+    /// re-encrypted. Restart `serve` with the new key afterwards and
+    /// destroy the old one. The --kms-* credential flags serve both the
+    /// current key and --to-kms.
+    #[command(group(clap::ArgGroup::new("new_key").required(true).args(["out", "to_kms"])))]
     RotateRootKey {
-        /// Where to write the new root key; must not exist yet.
+        /// Where to write a new local root key; must not exist yet.
         #[arg(long, value_name = "PATH")]
-        out: PathBuf,
+        out: Option<PathBuf>,
+        /// Move the root key to this KMS key instead, written as for
+        /// --root-key-kms. The key must allow both encrypt and decrypt;
+        /// that is checked before anything is written.
+        #[arg(long, value_name = "URI")]
+        to_kms: Option<String>,
         /// The server's data directory (the one `serve` uses).
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -1267,7 +1353,7 @@ async fn serve(args: ServeArgs) -> Result<(), CliError> {
     let mut shutdown = setup::Stop::listen()?;
     let data_dir = args.data_dir.clone();
     let mut config = ServerConfig::new(args.data_dir);
-    config.root_key = args.key.input();
+    config.root_key = args.key.input()?;
     let key_hint = config.root_key.clone();
     config.database_url = args.database_url;
     config.api_listen = args.api_listen;
@@ -1297,6 +1383,10 @@ async fn serve(args: ServeArgs) -> Result<(), CliError> {
             match &key_hint {
                 Some(RootKeyInput::File(path)) => format!(" --root-key-file {}", path.display()),
                 Some(RootKeyInput::Value(_)) => " (with TOKENLESS_ROOT_KEY set)".into(),
+                Some(RootKeyInput::Kms(kms)) => format!(
+                    " --root-key-kms {} (with the same KMS credential, if you gave one)",
+                    kms.uri
+                ),
                 None => String::new(),
             }
         );
@@ -1760,7 +1850,7 @@ async fn admin(command: AdminCommand) -> Result<(), CliError> {
         } => {
             let mut config = ServerConfig::new(data_dir);
             config.database_url = database_url;
-            config.root_key = key.input();
+            config.root_key = key.input()?;
             let creds = broker_server::reset_password(&config, &username).await?;
             print_credentials(
                 "Password reset. Save it now: it is shown only once. Every session of this account has ended.",
@@ -1771,22 +1861,47 @@ async fn admin(command: AdminCommand) -> Result<(), CliError> {
         }
         AdminCommand::RotateRootKey {
             out,
+            to_kms,
             data_dir,
             database_url,
             key,
         } => {
             let mut config = ServerConfig::new(data_dir);
             config.database_url = database_url;
-            config.root_key = key.input();
-            broker_server::rotate_root_key(&config, &out).await?;
+            config.root_key = key.input()?;
+            let (new, restart) = match (out, to_kms) {
+                (Some(path), _) => {
+                    let restart = format!("--root-key-file {}", path.display());
+                    (NewRootKey::File(path), restart)
+                }
+                (None, Some(uri)) => {
+                    let restart = format!(
+                        "--root-key-kms {uri} (with the same KMS credential, if you gave one)"
+                    );
+                    (NewRootKey::Kms(key.kms.config(&uri)), restart)
+                }
+                (None, None) => {
+                    return Err(broker_server::ServerError::Config {
+                        reason: "give --out <path> or --to-kms <uri>".into(),
+                    }
+                    .into())
+                }
+            };
+            broker_server::rotate_root_key(&config, &new).await?;
             eprintln!();
-            eprintln!("  New root key written to {}.", out.display());
+            match &new {
+                NewRootKey::File(path) => {
+                    eprintln!("  New root key written to {}.", path.display())
+                }
+                NewRootKey::Kms(kms) => eprintln!("  The root key is now {}.", kms.uri),
+            }
             eprintln!();
+            eprintln!("  Restart the server with: tokenless serve {restart} ...");
+            eprintln!("  Only the instance key was re-wrapped: the old key still opens copies of the data");
             eprintln!(
-                "  Restart the server with: tokenless serve --root-key-file {} ...",
-                out.display()
+                "  made before now, and through them the secrets added later. Destroy it and every"
             );
-            eprintln!("  The old key no longer opens this data: destroy it and its copies.");
+            eprintln!("  backup that holds it; if it may have leaked, rotate the stored secrets.");
             eprintln!();
             Ok(())
         }
@@ -3060,6 +3175,95 @@ mod tests {
         ])
         .is_err());
         assert!(super::Cli::try_parse_from(["tokenless", "login", "--no-browser"]).is_err());
+    }
+
+    #[test]
+    fn the_root_key_comes_from_one_place_and_rotation_names_its_target() {
+        use clap::Parser;
+        let kms = "ovh-okms://eu-west-rbx.okms.ovh.net/0f6e3f86-1c3c-4a4e-9a51-2f4f0d8a0c11/5b0c1f4e-8d6a-4c55-b1a2-3c4d5e6f7a8b";
+        let parse =
+            |args: &[&str]| super::Cli::try_parse_from(["tokenless"].iter().chain(args).copied());
+        assert!(parse(&["serve", "--root-key-kms", kms, "--kms-token-file", "t"]).is_ok());
+        assert!(parse(&[
+            "serve",
+            "--root-key-kms",
+            kms,
+            "--kms-client-cert",
+            "c",
+            "--kms-client-key",
+            "k"
+        ])
+        .is_ok());
+        // A move between clouds may need one credential for each.
+        let Ok(cli) = parse(&[
+            "admin",
+            "rotate-root-key",
+            "--root-key-kms",
+            kms,
+            "--kms-token-file",
+            "t",
+            "--to-kms",
+            "gcp-kms://projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            "--kms-credentials-file",
+            "sa.json",
+        ]) else {
+            panic!("a move from one KMS to another parses")
+        };
+        let super::Command::Admin {
+            command: super::AdminCommand::RotateRootKey { key, .. },
+        } = cli.command
+        else {
+            panic!("expected rotate-root-key")
+        };
+        let both = key.kms.config(kms);
+        assert_eq!(
+            (both.token_file, both.credentials_file),
+            (Some("t".into()), Some("sa.json".into()))
+        );
+        // One root key, and one credential for it.
+        assert!(parse(&["serve", "--root-key-kms", kms, "--root-key-file", "f"]).is_err());
+        assert!(parse(&[
+            "serve",
+            "--root-key-kms",
+            kms,
+            "--kms-token-file",
+            "t",
+            "--kms-client-cert",
+            "c"
+        ])
+        .is_err());
+
+        // Rotation needs exactly one target.
+        assert!(parse(&["admin", "rotate-root-key"]).is_err());
+        assert!(parse(&["admin", "rotate-root-key", "--out", "n", "--to-kms", kms]).is_err());
+        let Ok(cli) = parse(&[
+            "admin",
+            "rotate-root-key",
+            "--root-key-file",
+            "old",
+            "--to-kms",
+            kms,
+            "--kms-token-file",
+            "t",
+        ]) else {
+            panic!("a rotation to a KMS key parses")
+        };
+        let super::Command::Admin {
+            command: super::AdminCommand::RotateRootKey { to_kms, key, .. },
+        } = cli.command
+        else {
+            panic!("expected rotate-root-key")
+        };
+        assert_eq!(to_kms.as_deref(), Some(kms));
+        let target = key.kms.config(kms);
+        assert_eq!(
+            target.token_file.as_deref(),
+            Some(std::path::Path::new("t"))
+        );
+        assert!(matches!(
+            key.input(),
+            Ok(Some(super::RootKeyInput::File(_)))
+        ));
     }
 
     #[test]

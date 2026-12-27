@@ -26,6 +26,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::error::ServerError;
+use tokenless_dataplane::tls::pem_problem;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_API_CONNECTIONS: usize = 512;
@@ -71,8 +72,9 @@ impl ApiTlsFiles {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
                 tls_err(format!(
-                    "certificate file {} is not valid PEM: {e}",
-                    self.cert.display()
+                    "certificate file {} is not valid PEM: {}",
+                    self.cert.display(),
+                    pem_problem(&e)
                 ))
             })?;
         if chain.is_empty() {
@@ -83,8 +85,9 @@ impl ApiTlsFiles {
         }
         let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
             tls_err(format!(
-                "private key file {} holds no usable PKCS#8, PKCS#1 or SEC1 key: {e}",
-                self.key.display()
+                "private key file {} holds no usable PKCS#8, PKCS#1 or SEC1 key: {}",
+                self.key.display(),
+                pem_problem(&e)
             ))
         })?;
         let mut config =
@@ -237,6 +240,27 @@ mod tests {
         };
         let err = empty.load().unwrap_err().to_string();
         assert!(err.contains("no CERTIFICATE"), "{err}");
+
+        // A key whose line breaks were lost is refused without quoting it,
+        // whichever file it is given as.
+        let key = std::fs::read_to_string(&files.key).unwrap();
+        let one_line = dir.path().join("one-line.key");
+        std::fs::write(&one_line, key.replace('\n', "\\n")).unwrap();
+        let secret = format!("{:?}", &key.lines().nth(1).unwrap().as_bytes()[..12]);
+        for (cert, key) in [(&files.cert, &one_line), (&one_line, &files.key)] {
+            let err = ApiTlsFiles {
+                cert: cert.clone(),
+                key: key.clone(),
+            }
+            .load()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("one-line.key") && err.contains("line breaks are intact"),
+                "{err}"
+            );
+            assert!(!err.contains(secret.trim_matches(['[', ']'])), "{err}");
+        }
 
         // A key from another pair is refused.
         let other = tempfile::tempdir().unwrap();

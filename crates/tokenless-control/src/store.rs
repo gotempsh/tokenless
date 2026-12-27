@@ -934,10 +934,13 @@ pub trait NodeStore: Send + Sync {
         value: Vec<u8>,
     ) -> Result<Vec<u8>, StoreError>;
 
-    /// Replaces stored key material. `NotFound` if `name` is missing.
+    /// Replaces stored key material, only while it is still `expected`: of
+    /// two replacements that started from the same value, one wins.
+    /// `NotFound` if `name` is missing, `Conflict` if it holds another value.
     async fn replace_key_material(
         &self,
         name: &str,
+        expected: &[u8],
         value: Vec<u8>,
         audit: &[AuditEvent],
     ) -> Result<(), StoreError>;

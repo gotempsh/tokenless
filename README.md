@@ -381,8 +381,10 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/vaults/<vault-id>/sessions \
 - Secrets are encrypted under data keys, which are encrypted under a
   root key the database never holds. Keep the root key outside the data
   directory: `--root-key-file /etc/tokenless/root.key` (create one with
-  `openssl rand -base64 32`) or `TOKENLESS_ROOT_KEY`. Without it, `serve`
-  creates `data/root.key` and warns at every start. Back up the database
+  `openssl rand -base64 32`) or `TOKENLESS_ROOT_KEY`, or keep it in
+  a KMS (AWS, Google Cloud, Azure, OVHcloud or Scaleway) with
+  `--root-key-kms`. Without any of them, `serve` creates `data/root.key`
+  and warns at every start. Back up the database
   and the key separately. See
   [Deploy → The root key](site/docs/content/deploy.mdx#the-root-key).
 - Logs are JSON lines on stdout. Set `RUST_LOG` (for example

@@ -35,7 +35,12 @@ pub fn fingerprint(pem: &str) -> Result<String, LauncherError> {
     let cert = CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
         .ok_or_else(|| LauncherError::config("the interception CA response holds no certificate"))?
-        .map_err(|e| LauncherError::config(format!("the interception CA is not valid PEM: {e}")))?;
+        .map_err(|e| {
+            LauncherError::config(format!(
+                "the interception CA is not valid PEM: {}",
+                tokenless_dataplane::tls::pem_problem(&e)
+            ))
+        })?;
     let digest = Sha256::digest(cert.as_ref());
     Ok(digest
         .iter()
