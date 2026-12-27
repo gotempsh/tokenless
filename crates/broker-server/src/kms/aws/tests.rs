@@ -268,6 +268,47 @@ async fn a_web_identity_is_traded_at_sts() {
     );
 }
 
+/// STS reports a brief failure to reach the identity provider as a 400.
+#[tokio::test]
+async fn sts_is_asked_again_when_it_could_not_reach_the_identity_provider() {
+    let (origin, seen) = serve(|r, n| match n {
+        0 => (
+            400,
+            "<ErrorResponse><Error><Code>IDPCommunicationError</Code></Error></ErrorResponse>"
+                .into(),
+        ),
+        1 => (
+            200,
+            "<Credentials><AccessKeyId>ASIAWEB</AccessKeyId><SecretAccessKey>s</SecretAccessKey>\
+             <SessionToken>t</SessionToken></Credentials>"
+                .into(),
+        ),
+        2 => kms(r),
+        _ => (
+            400,
+            "<ErrorResponse><Error><Code>InvalidIdentityToken</Code></Error></ErrorResponse>"
+                .into(),
+        ),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "jwt").unwrap();
+    let key = key(
+        &origin,
+        Source::WebIdentity {
+            sts: origin.clone(),
+            token_file: file,
+            role_arn: "arn:aws:iam::111122223333:role/tokenless".into(),
+        },
+    );
+    key.encrypt(b"k", "ctx").await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    let err = key.encrypt(b"k", "ctx").await.unwrap_err().to_string();
+    assert!(err.contains("InvalidIdentityToken"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 4, "a refusal is final");
+}
+
 fn find(vars: &[(&str, &str)]) -> Result<Source, String> {
     let vars: HashMap<String, String> = vars
         .iter()

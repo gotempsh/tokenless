@@ -149,7 +149,8 @@ fn explain_sts(_: &str, refused: &Refused<'_>) -> Explained {
             &[("request id", refused.request_id)],
             Some("Check the role's trust policy and AWS_ROLE_ARN"),
         ),
-        transient: false,
+        // STS could not reach the identity provider; sent with status 400.
+        transient: xml(refused.body, "Code") == Some("IDPCommunicationError"),
     }
 }
 
